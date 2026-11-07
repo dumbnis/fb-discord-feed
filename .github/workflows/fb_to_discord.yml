@@ -57,6 +57,6 @@ jobs:
           git add last_post_id.txt
           if ! git diff --staged --quiet; then
             git commit -m "Update last seen Facebook post ID"
-            git pull --rebase origin main
+            git pull --rebase -X ours origin main
             git push
           fi
