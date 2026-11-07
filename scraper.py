@@ -40,9 +40,7 @@ def save_state(seen_ids):
 def to_mbasic_url(url):
     if not url:
         return ""
-    # Convert any facebook.com URL to mbasic.facebook.com
-    m_url = url.replace("www.facebook.com", "mbasic.facebook.com").replace("m.facebook.com", "mbasic.facebook.com")
-    return m_url
+    return url.replace("www.facebook.com", "mbasic.facebook.com").replace("m.facebook.com", "mbasic.facebook.com")
 
 
 def normalize_fb_url(url):
@@ -71,7 +69,6 @@ def clean_alphanumeric(text):
 
 
 def fetch_mbasic_post_details(post_url):
-    """Scrapes an individual post via mbasic.facebook.com to get full caption and images."""
     m_url = to_mbasic_url(post_url)
     try:
         r = requests.get(m_url, headers=MOBILE_HEADERS, timeout=15)
@@ -79,21 +76,17 @@ def fetch_mbasic_post_details(post_url):
             return None
         soup = BeautifulSoup(r.text, "html.parser")
 
-        # 1. Extract caption text
-        text_div = soup.find("div", {"data-ft": True}) or soup.find("div", id=re.dumps(r"u_0_"))
+        text_div = soup.find("div", {"data-ft": True}) or soup.find("div", id=re.compile(r"u_0_"))
         caption = ""
         if text_div:
             caption = text_div.get_text(separator="\n", strip=True)
         else:
-            # Fallback paragraph search
             p_tags = soup.find_all("p")
             if p_tags:
                 caption = "\n".join([p.get_text(strip=True) for p in p_tags if p.get_text(strip=True)])
 
-        # Clean UI noise
         caption = re.sub(r"(讚|留言|分享|Full Story|See More|查看更多).*$", "", caption).strip()
 
-        # 2. Extract image links (mbasic links to full-res images via /photo.php?fbid=...)
         image_urls = []
         for a in soup.find_all("a", href=True):
             if "/photo.php?" in a["href"] or "pictoken" in a["href"] or "/photos/" in a["href"]:
@@ -101,14 +94,11 @@ def fetch_mbasic_post_details(post_url):
                 if img_tag and img_tag.get("src"):
                     src = img_tag["src"]
                     if "scontent" in src and "p50x50" not in src:
-                        # Convert thumbnail to higher res if possible
                         high_res = src.replace("p50x50", "s720x720").replace("p100x100", "s720x720")
                         if high_res not in image_urls:
                             image_urls.append(high_res)
 
-        # 3. Check for video
         video_url = post_url if ("/reel/" in post_url or "/videos/" in post_url or soup.find("video")) else None
-
         norm_text = clean_alphanumeric(caption)
         post_id = normalize_fb_url(post_url) or hashlib.sha256(norm_text[:80].encode("utf-8")).hexdigest()[:16]
 
@@ -138,7 +128,6 @@ def scrape_mbasic_timeline(page_url):
         collected_posts = []
         seen_ids = set()
 
-        # Find all post links or story wrappers on mbasic
         for a in soup.find_all("a", href=True):
             href = a["href"]
             if any(p in href for p in ["/story.php?", "/posts/", "/photos/", "/videos/", "/reel/"]):
@@ -149,11 +138,10 @@ def scrape_mbasic_timeline(page_url):
                     post_id = normalize_fb_url(clean_href)
                     if post_id and post_id not in seen_ids and len(collected_posts) < MAX_POSTS_TO_CHECK:
                         seen_ids.add(post_id)
-                        # Fetch individual post details via mbasic
                         post_obj = fetch_mbasic_post_details(clean_href)
                         if post_obj and (post_obj["text"] or post_obj["images"] or post_obj["video_url"]):
                             collected_posts.append(post_obj)
-                            time.sleep(0.5)  # Be polite
+                            time.sleep(0.5)
 
         return collected_posts
     except Exception as e:
@@ -172,7 +160,6 @@ def send_to_discord(post, is_first=True):
     if post["video_url"]:
         lines.append(f"🎥 **Watch Video:** <{post['video_url']}>")
     elif post["url"]:
-        # Convert mbasic URL back to clean www URL for Discord display
         clean_web_url = post["url"].replace("mbasic.facebook.com", "www.facebook.com")
         lines.append(f"🔗 **Post Link:** <{clean_web_url}>")
 
