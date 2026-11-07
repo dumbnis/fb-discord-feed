@@ -1,7 +1,6 @@
 import os
 import re
 import io
-import json
 import time
 import hashlib
 import html
@@ -10,10 +9,9 @@ from urllib.parse import unquote, urlparse, parse_qs, quote
 from bs4 import BeautifulSoup, NavigableString
 from playwright.sync_api import sync_playwright
 
-FB_PAGE_URL = os.environ.get("FB_PAGE_URL", "").strip() or "https://www.facebook.com/WhereWindsMeetHMT"
+FB_PAGE_URL = os.environ.get("FB_PAGE_URL", "").strip()
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 DISCORD_THREAD_ID = os.environ.get("DISCORD_THREAD_ID", "").strip()
-FB_COOKIES_JSON = os.environ.get("FB_COOKIES_JSON", "").strip()
 
 STATE_FILE = "last_post_id.txt"
 LOOKBACK_HOURS = 5
@@ -58,6 +56,32 @@ def save_state(seen_ids):
     unique_ids = list(dict.fromkeys(x for x in seen_ids if x))
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         f.write("\n".join(unique_ids[-80:]) + "\n")
+
+
+def resolve_canonical_page_url(url):
+    """Resolves /share/ links to the canonical Facebook Page URL without triggering a login wall."""
+    if not url:
+        return ""
+    try:
+        r = requests.get(url, headers=CRAWLER_HEADERS, allow_redirects=True, timeout=15)
+        if "/login" in r.url:
+            qs = parse_qs(urlparse(r.url).query)
+            if "next" in qs:
+                return qs["next"][0].split("?")[0].rstrip("/")
+
+        soup = BeautifulSoup(r.text, "html.parser")
+        og_url = soup.find("meta", {"property": "og:url"})
+        if og_url and og_url.get("content"):
+            clean = html.unescape(og_url["content"]).split("?")[0].rstrip("/")
+            if "/login" not in clean:
+                return clean
+
+        final_url = r.url.split("?")[0].rstrip("/")
+        if "/login" not in final_url and "/share/" not in final_url:
+            return final_url
+    except Exception as e:
+        print(f"URL resolution note: {e}")
+    return url.split("?")[0].rstrip("/")
 
 
 def normalize_fb_url(url):
@@ -112,52 +136,19 @@ def is_login_wall_text(text):
     return low == "facebook" or low.startswith("facebook\n") or any(sig in low for sig in LOGIN_WALL_SIGNATURES)
 
 
-def load_cookies_into_context(context, raw_cookies):
-    if not raw_cookies:
-        return
-    try:
-        data = json.loads(raw_cookies)
-        if isinstance(data, dict) and "cookies" in data:
-            data = data["cookies"]
-        cookies = []
-        for c in data:
-            if not isinstance(c, dict) or not c.get("name") or c.get("value") is None:
-                continue
-            cookie = {
-                "name": str(c["name"]),
-                "value": str(c["value"]),
-                "domain": c.get("domain", ".facebook.com"),
-                "path": c.get("path", "/"),
-                "secure": bool(c.get("secure", True)),
-                "httpOnly": bool(c.get("httpOnly", False))
-            }
-            same_site = str(c.get("sameSite", "")).capitalize()
-            if same_site in ("Strict", "Lax", "None"):
-                cookie["sameSite"] = same_site
-            cookies.append(cookie)
-        if cookies:
-            context.add_cookies(cookies)
-            print(f"Loaded {len(cookies)} Facebook cookies into browser session.")
-    except Exception as e:
-        print(f"Cookie load note (continuing without cookies): {e}")
-
-
 def extract_post_timestamp(container, now_ts=None):
-    """Extracts Unix epoch timestamp (seconds) from data-utime, JSON creation_time, or relative time strings."""
+    """Extracts Unix epoch timestamp (seconds) from data-utime, JSON creation_time, or relative time text."""
     now_ts = now_ts or int(time.time())
 
-    # 1. Exact Unix timestamp on <abbr data-utime="...">
     abbr = container.find("abbr", attrs={"data-utime": True})
     if abbr and str(abbr["data-utime"]).isdigit():
         return int(abbr["data-utime"])
 
-    # 2. Embedded JSON timestamp inside container HTML
     raw_html = str(container)
     m_json = re.search(r'"(?:creation_time|publish_time)"\s*:\s*(\d{10})', raw_html)
     if m_json:
         return int(m_json.group(1))
 
-    # 3. Relative time strings (zh-TW & English)
     header_text = " ".join(container.stripped_strings)[:160]
     if re.search(r"(?:剛剛|剛才|just now)", header_text, re.IGNORECASE):
         return now_ts - 30
@@ -218,7 +209,7 @@ def pick_best_img_src(img_tag):
 
 
 def fetch_og_hd_images(url):
-    """Fetches official full-resolution signed og:image URLs via Facebook's crawler header."""
+    """Fetches official full-resolution signed og:image URLs via Facebook's crawler User-Agent."""
     hd_urls = []
     if not url:
         return hd_urls
@@ -452,13 +443,12 @@ def scrape_via_embed_plugin(context, target_url):
     return None
 
 
-def scrape_page_timeline_plugin(context, page_url, now_ts):
-    clean_page = page_url.split("?")[0].strip()
+def scrape_page_timeline_plugin(context, canonical_page_url, now_ts):
     plugin_url = (
         f"https://www.facebook.com/plugins/page.php?"
-        f"href={quote(clean_page, safe='')}&tabs=timeline&width=500&height=1500&small_header=true&adapt_container_width=true"
+        f"href={quote(canonical_page_url, safe='')}&tabs=timeline&width=500&height=1500&small_header=true&adapt_container_width=true"
     )
-    print(f"Checking Page Timeline Plugin for: {clean_page}")
+    print(f"Loading Page Timeline Plugin for: {canonical_page_url}")
     p = context.new_page()
     posts = []
 
@@ -517,7 +507,7 @@ def scrape_page_timeline_plugin(context, page_url, now_ts):
             if not caption and not image_urls and not video_url:
                 continue
 
-            post_obj = build_post_obj(post_url or clean_page, caption, image_urls, video_url, ts)
+            post_obj = build_post_obj(post_url or canonical_page_url, caption, image_urls, video_url, ts)
             if not any(is_same_post(post_obj, ex) for ex in posts):
                 posts.append(post_obj)
                 if len(posts) >= MAX_POSTS_TO_CHECK:
@@ -530,18 +520,14 @@ def scrape_page_timeline_plugin(context, page_url, now_ts):
     return posts
 
 
-def scrape_direct_page_feed(context, page_url, now_ts):
-    print(f"Scraping live Facebook page directly: {page_url}")
+def scrape_direct_page_feed(context, canonical_page_url, now_ts):
+    print(f"Scraping public page feed: {canonical_page_url}")
     p = context.new_page()
     collected = []
-    resolved_url = page_url
 
     try:
-        p.goto(page_url, wait_until="domcontentloaded", timeout=40000)
+        p.goto(canonical_page_url, wait_until="domcontentloaded", timeout=40000)
         time.sleep(3.5)
-        resolved_url = p.url.split("?")[0].rstrip("/")
-        if "/login" in resolved_url:
-            resolved_url = "https://www.facebook.com/WhereWindsMeetHMT"
 
         for _ in range(3):
             p.evaluate("""() => {
@@ -561,11 +547,10 @@ def scrape_direct_page_feed(context, page_url, now_ts):
             }""")
             time.sleep(1.5)
 
-        html_content = p.content()
-        soup = BeautifulSoup(html_content, "html.parser")
-
+        soup = BeautifulSoup(p.content(), "html.parser")
         articles = soup.find_all("div", {"role": "article"})
         print(f"Direct page DOM found {len(articles)} article element(s).")
+
         for art in articles:
             if is_card_pinned(art):
                 continue
@@ -594,7 +579,7 @@ def scrape_direct_page_feed(context, page_url, now_ts):
             if not post_url and not caption:
                 continue
 
-            post_obj = build_post_obj(post_url or resolved_url, caption, image_urls, video_url, ts)
+            post_obj = build_post_obj(post_url or canonical_page_url, caption, image_urls, video_url, ts)
             if not any(is_same_post(post_obj, ex) for ex in collected):
                 collected.append(post_obj)
                 if len(collected) >= MAX_POSTS_TO_CHECK:
@@ -604,11 +589,14 @@ def scrape_direct_page_feed(context, page_url, now_ts):
     finally:
         p.close()
 
-    return collected, resolved_url
+    return collected
 
 
 def scrape_recent_fb_posts(page_url):
     now_ts = int(time.time())
+    canonical_url = resolve_canonical_page_url(page_url)
+    print(f"Resolved canonical Facebook Page URL: {canonical_url}")
+
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         context = browser.new_context(
@@ -617,22 +605,19 @@ def scrape_recent_fb_posts(page_url):
             device_scale_factor=2,
             locale="zh-TW"
         )
-        load_cookies_into_context(context, FB_COOKIES_JSON)
 
-        direct_posts, canonical_url = scrape_direct_page_feed(context, page_url, now_ts)
         plugin_posts = scrape_page_timeline_plugin(context, canonical_url, now_ts)
+        direct_posts = scrape_direct_page_feed(context, canonical_url, now_ts)
 
-        combined = list(plugin_posts) if plugin_posts else []
+        combined = list(plugin_posts)
         for dp in direct_posts:
             if not any(is_same_post(dp, existing) for existing in combined):
                 combined.append(dp)
             else:
-                # Merge timestamp if one source had it and the other didn't
                 for existing in combined:
                     if is_same_post(dp, existing) and not existing.get("timestamp") and dp.get("timestamp"):
                         existing["timestamp"] = dp["timestamp"]
 
-        # Enrich candidate posts that are missing timestamps or full media
         for post in combined:
             if post.get("url") and (not post.get("timestamp") or (not post.get("images") and not post.get("video_url"))):
                 enriched = scrape_via_embed_plugin(context, post["url"])
@@ -772,13 +757,11 @@ if __name__ == "__main__":
         if is_seen_post(p, seen_set):
             continue
         ts = p.get("timestamp", 0)
-        # Include if timestamp is within last 5 hours, or if timestamp wasn't exposed on the very top post above a seen post
         if ts >= cutoff_ts:
             posts_to_send.append(p)
         elif ts == 0 and idx == 0 and seen_set and any(is_seen_post(later, seen_set) for later in posts[1:4]):
             posts_to_send.append(p)
 
-    # Sort oldest to newest so Discord thread reads in chronological order
     posts_to_send.reverse()
     if any(p.get("timestamp") for p in posts_to_send):
         posts_to_send.sort(key=lambda x: x.get("timestamp") or now_ts)
