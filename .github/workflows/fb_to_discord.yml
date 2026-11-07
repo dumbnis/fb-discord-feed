@@ -9,7 +9,7 @@ on:
 jobs:
   scrape-and-post:
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
+    timeout-minutes: 3
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -20,8 +20,21 @@ jobs:
           python-version: '3.12'
           cache: 'pip'
 
+      - name: Cache Playwright Chromium Binary
+        id: playwright-cache
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-1.49.1
+
       - name: Install dependencies
-        run: pip install requests beautifulsoup4
+        run: |
+          pip install -r requirements.txt
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
+            playwright install --with-deps chromium
+          else
+            playwright install-deps chromium
+          fi
 
       - name: Run Scraper
         env:
