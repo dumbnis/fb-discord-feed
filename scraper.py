@@ -4,7 +4,6 @@ import io
 import json
 import time
 import hashlib
-import html
 import requests
 from urllib.parse import unquote, urlparse, parse_qs, quote
 from bs4 import BeautifulSoup, NavigableString
@@ -16,18 +15,8 @@ DISCORD_THREAD_ID = os.environ.get("DISCORD_THREAD_ID", "").strip()
 FB_COOKIES_JSON = os.environ.get("FB_COOKIES_JSON", "").strip()
 
 STATE_FILE = "last_post_id.txt"
-MAX_POSTS_TO_CHECK = 12
+MAX_POSTS_TO_CHECK = 10
 TARGET_WEBHOOK = f"{DISCORD_WEBHOOK_URL}?thread_id={DISCORD_THREAD_ID}"
-
-CRAWLER_HEADERS = {
-    "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
-    "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8"
-}
-
-BROWSER_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8"
-}
 
 LOGIN_WALL_SIGNATURES = [
     "探索你喜愛的事物", "建立新帳號", "電子郵件地址或手機號碼",
@@ -55,49 +44,33 @@ def load_state():
 
 
 def save_state(seen_ids):
-    # Preserve order while deduplicating
-    unique_ids = list(dict.fromkeys(x for x in seen_ids if x))
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        f.write("\n".join(unique_ids[-60:]) + "\n")
+        f.write("\n".join(seen_ids[-40:]) + "\n")
 
 
 def normalize_fb_url(url):
     if not url:
         return ""
-    url = unquote(url).strip()
+    url = unquote(url).split("?")[0].strip()
     patterns = [
         r"(pfbid[A-Za-z0-9]+)",
         r"/reel/(\d+)",
         r"/videos/(\d+)",
-        r"story_fbid=([A-Za-z0-9]+)",
         r"/posts/([A-Za-z0-9]+)",
+        r"story_fbid=([A-Za-z0-9]+)",
         r"fbid=(\d+)"
     ]
     for pat in patterns:
         m = re.search(pat, url)
         if m:
             return m.group(1)
-    return url.split("?")[0].rstrip("/")
+    return url.rstrip("/")
 
 
 def clean_alphanumeric(text):
     if not text:
         return ""
     return re.sub(r"[\W_]+", "", text, flags=re.UNICODE)
-
-
-def is_same_post(p1, p2):
-    if not p1 or not p2:
-        return False
-    if p1.get("id") and p2.get("id") and p1["id"] == p2["id"]:
-        return True
-    if p1.get("text_hash") and p2.get("text_hash") and p1["text_hash"] == p2["text_hash"]:
-        return True
-    n1 = p1.get("norm_text", "")
-    n2 = p2.get("norm_text", "")
-    if len(n1) >= 20 and len(n2) >= 20 and (n1[:25] in n2 or n2[:25] in n1):
-        return True
-    return False
 
 
 def is_login_wall_text(text):
@@ -125,174 +98,64 @@ def is_valid_post_image(src, width=None, height=None):
     return True
 
 
-def get_image_file_id(url):
-    m = re.search(r"/(\d+_\d+_\d+_[a-zA-Z])\.(?:jpg|png|webp)", url)
-    if m:
-        return m.group(1)
-    return url.split("?")[0]
-
-
-def extract_best_img_url(img_tag):
-    srcset = img_tag.get("srcset", "").strip()
-    if srcset:
-        best_url = None
-        max_w = -1
-        for part in srcset.split(","):
-            tokens = part.strip().split()
-            if not tokens:
-                continue
-            url_candidate = html.unescape(tokens[0])
-            w = 0
-            if len(tokens) > 1 and tokens[1].endswith("w") and tokens[1][:-1].isdigit():
-                w = int(tokens[1][:-1])
-            if w >= max_w:
-                max_w = w
-                best_url = url_candidate
-        if best_url and "scontent" in best_url:
-            return best_url
-    return html.unescape(img_tag.get("src", ""))
-
-
-def extract_photo_fbid(href):
-    """Extracts the numeric photo fbid from either ?fbid=123 or /photos/pcb.111/123456/"""
-    parsed = urlparse(href)
-    qs = parse_qs(parsed.query)
-    if "fbid" in qs and qs["fbid"][0].isdigit():
-        return qs["fbid"][0]
-    m = re.search(r"/photos/(?:[^/]+/)?(\d{10,})", parsed.path)
-    if m:
-        return m.group(1)
-    return None
-
-
-def fetch_hd_image_via_crawler(photo_url_or_fbid):
-    """
-    Fetches the full-resolution 1080p/2K og:image from Facebook's photo permalink
-    using Facebook's official crawler User-Agent.
-    """
-    urls_to_try = []
-    if photo_url_or_fbid.isdigit():
-        urls_to_try.append(f"https://www.facebook.com/photo/?fbid={photo_url_or_fbid}")
-        urls_to_try.append(f"https://www.facebook.com/photo.php?fbid={photo_url_or_fbid}")
-    else:
-        fbid = extract_photo_fbid(photo_url_or_fbid)
-        if fbid:
-            urls_to_try.append(f"https://www.facebook.com/photo/?fbid={fbid}")
-        urls_to_try.append(photo_url_or_fbid)
-
-    for target in urls_to_try:
-        try:
-            r = requests.get(target, headers=CRAWLER_HEADERS, timeout=15)
-            if r.status_code != 200:
-                continue
-            soup = BeautifulSoup(r.text, "html.parser")
-            best_img = None
-            for meta in soup.find_all("meta", {"property": "og:image"}):
-                content = html.unescape(meta.get("content", "")).strip()
-                if is_valid_post_image(content):
-                    # Prefer uncropped full-res URLs without /p...x.../ or /s...x.../
-                    if not best_img or (
-                        not re.search(r"/[ps]\d+x\d+/", content) and re.search(r"/[ps]\d+x\d+/", best_img)
-                    ):
-                        best_img = content
-            if best_img:
-                return best_img
-        except Exception:
+def prepare_playwright_cookies(raw_json_str):
+    cookies = json.loads(raw_json_str)
+    valid_cookies = []
+    for c in cookies:
+        if not isinstance(c, dict) or "name" not in c or "value" not in c:
             continue
-    return None
+        cookie = {
+            "name": str(c["name"]),
+            "value": str(c["value"]),
+            "domain": c.get("domain", ".facebook.com"),
+            "path": c.get("path", "/"),
+            "secure": bool(c.get("secure", True)),
+            "httpOnly": bool(c.get("httpOnly", False))
+        }
+        valid_cookies.append(cookie)
+    return valid_cookies
 
 
-def fetch_full_post_via_crawler(post_url):
-    clean_url = post_url.split("?")[0].strip()
+def dismiss_login_popups(page):
     try:
-        r = requests.get(clean_url, headers=CRAWLER_HEADERS, timeout=15)
-        if r.status_code != 200:
-            return "", []
-        soup = BeautifulSoup(r.text, "html.parser")
-
-        desc = ""
-        meta_desc = soup.find("meta", {"property": "og:description"}) or soup.find("meta", {"name": "description"})
-        if meta_desc and meta_desc.get("content"):
-            cand = html.unescape(meta_desc["content"]).strip()
-            if not is_login_wall_text(cand):
-                desc = cand
-
-        hd_imgs = []
-        seen_fids = set()
-        for meta_img in soup.find_all("meta", {"property": "og:image"}):
-            content = html.unescape(meta_img.get("content", "")).strip()
-            if is_valid_post_image(content):
-                fid = get_image_file_id(content)
-                if fid not in seen_fids:
-                    seen_fids.add(fid)
-                    hd_imgs.append(content)
-        return desc, hd_imgs
+        page.evaluate("""() => {
+            const closeBtns = document.querySelectorAll('div[aria-label="Close"], div[aria-label="關閉"], div[role="button"][aria-label="Close"]');
+            for (const btn of closeBtns) {
+                if (btn.offsetParent !== null) { btn.click(); }
+            }
+            const dialogs = document.querySelectorAll('div[role="dialog"], div[data-nosnippet]');
+            for (const d of dialogs) {
+                if (d.innerText && (d.innerText.includes('登入') || d.innerText.includes('Log in') || d.innerText.includes('探索你喜愛的事物'))) {
+                    d.remove();
+                }
+            }
+            document.documentElement.style.overflow = 'auto';
+            document.body.style.overflow = 'auto';
+        }""")
     except Exception:
-        return "", []
+        pass
 
 
-def extract_hd_images_from_embed_or_article(soup, post_url=None):
-    photo_targets = []
-    for a in soup.find_all("a", href=True):
-        href = html.unescape(a["href"])
-        if any(p in href for p in ["/photo.php", "/photo/", "/photos/"]):
-            full_href = f"https://www.facebook.com{href}" if href.startswith("/") else href
-            fbid = extract_photo_fbid(full_href)
-            target = fbid if fbid else full_href.split("?")[0]
-            if target not in photo_targets:
-                photo_targets.append(target)
-
-    hd_images = []
-    seen_fids = set()
-
-    # 1. Upgrade every photo target to 1080p/2K via crawler og:image
-    for target in photo_targets[:10]:
-        hd_url = fetch_hd_image_via_crawler(target)
-        if hd_url:
-            fid = get_image_file_id(hd_url)
-            if fid not in seen_fids:
-                seen_fids.add(fid)
-                hd_images.append(hd_url)
-
-    # 2. Check crawler og:image on the main post URL if any images are still missing
-    if post_url and len(hd_images) < len(photo_targets):
-        _, post_og_imgs = fetch_full_post_via_crawler(post_url)
-        for img_url in post_og_imgs:
-            fid = get_image_file_id(img_url)
-            if fid not in seen_fids:
-                seen_fids.add(fid)
-                hd_images.append(img_url)
-
-    # 3. Fallback to highest-res img tags in DOM if crawler couldn't resolve some photos
-    if len(hd_images) < len(photo_targets) or not hd_images:
-        for img in soup.find_all("img"):
-            src = extract_best_img_url(img)
-            if is_valid_post_image(src, img.get("width"), img.get("height")):
-                fid = get_image_file_id(src)
-                if fid not in seen_fids:
-                    seen_fids.add(fid)
-                    hd_images.append(src)
-
-    return hd_images
+def expand_all_see_more(page, container_element=None):
+    try:
+        target = container_element if container_element else page
+        target.evaluate("""(root) => {
+            const doc = root || document;
+            const buttons = doc.querySelectorAll('div[role="button"], span[role="button"], a');
+            const labels = ['see more', '查看更多', '顯示更多', '更多', '... 更多'];
+            for (const btn of buttons) {
+                const txt = (btn.innerText || '').trim().toLowerCase();
+                if (labels.includes(txt) || txt.endsWith('查看更多') || txt.endsWith('see more')) {
+                    btn.click();
+                }
+            }
+        }""")
+        time.sleep(1.0)
+    except Exception:
+        pass
 
 
 def prepare_dom_for_1to1_text(soup_element):
-    # 1. Remove "……" / "... 查看更多" hidden truncation elements in embed/legacy DOM
-    for hide_el in soup_element.find_all(class_="text_exposed_hide"):
-        hide_el.decompose()
-
-    # 2. Unwrap .text_exposed_show so hidden second-half of caption merges seamlessly
-    for show_el in soup_element.find_all(class_="text_exposed_show"):
-        show_el.unwrap()
-
-    # 3. Remove standalone "查看更多" / "See more" links/buttons
-    for el in soup_element.find_all(["a", "div", "span"]):
-        if el.attrs and el.get("role") == "button" or el.name == "a":
-            txt = el.get_text(strip=True).lower()
-            if txt in ["查看更多", "see more", "顯示更多", "更多", "... 更多", "…更多"]:
-                el.decompose()
-
-    # 4. Replace emoji <img> tags with their Unicode alt text
     for img in soup_element.find_all("img"):
         alt = img.get("alt", "")
         src = img.get("src", "")
@@ -301,7 +164,6 @@ def prepare_dom_for_1to1_text(soup_element):
         else:
             img.decompose()
 
-    # 5. Unwrap l.facebook.com tracking URLs into clean clickable links
     for a in soup_element.find_all("a", href=True):
         href = a["href"]
         if "l.facebook.com/l.php?u=" in href:
@@ -309,27 +171,17 @@ def prepare_dom_for_1to1_text(soup_element):
             if "u" in parsed:
                 a.string = unquote(parsed["u"][0])
 
-    # 6. Preserve line breaks and paragraph spacing
     for br in soup_element.find_all("br"):
         br.replace_with(NavigableString("\n"))
-
-    for p_tag in soup_element.find_all("p"):
-        p_tag.append(NavigableString("\n\n"))
 
 
 def clean_extracted_lines(lines):
     cleaned = []
     for line in lines:
-        line = re.sub(
-            r"\s*(?:\.{2,}|…+)?\s*(?:See less|顯示較少|See more|查看更多|顯示更多)\d*\s*$",
-            "",
-            line,
-            flags=re.IGNORECASE
-        ).rstrip()
-        line = re.sub(r"^燕雲十六聲\s*\d+\s*(?:小時|分鐘|天|週|小時前|分鐘前|天前)前?\s*", "", line).strip()
+        line = re.sub(r"\s*(See less|顯示較少|See more|查看更多|顯示更多)\s*$", "", line, flags=re.IGNORECASE).rstrip()
         stripped = line.strip()
 
-        if stripped and is_login_wall_text(stripped):
+        if is_login_wall_text(stripped):
             continue
         if stripped.lower() in UI_STOP_PHRASES:
             break
@@ -350,25 +202,23 @@ def clean_extracted_lines(lines):
     return result
 
 
-def extract_1to1_caption(soup):
+def extract_1to1_caption(soup, allow_fallback_root=False):
     msg_container = (
         soup.find("div", {"data-ad-preview": "message"})
         or soup.find("div", {"data-ad-comet-preview": "message"})
         or soup.find("div", {"data-ad-rendering-role": "story_message"})
-        or soup.find("div", class_=re.compile(r"\buserContent\b"))
-        or soup.find("div", class_="_5pbx")
+        or soup.find("div", class_=re.compile(r"userContent"))
     )
 
-    if not msg_container:
+    if not msg_container and not allow_fallback_root:
         return ""
 
-    # Work on a copy so we don't mutate soup before image extraction if called out of order
-    container_copy = BeautifulSoup(str(msg_container), "html.parser")
-    prepare_dom_for_1to1_text(container_copy)
+    target_root = msg_container if msg_container else soup
+    prepare_dom_for_1to1_text(target_root)
 
     paragraphs = []
     leaf_divs = []
-    for div in container_copy.find_all("div", {"dir": "auto"}):
+    for div in target_root.find_all("div", {"dir": "auto"}):
         if not div.find("div", {"dir": "auto"}):
             leaf_divs.append(div)
 
@@ -389,7 +239,7 @@ def extract_1to1_caption(soup):
                 paragraphs.append("")
             paragraphs.append(block_text)
     else:
-        raw_text = "".join(container_copy.strings)
+        raw_text = "".join(target_root.strings)
         paragraphs = [line.strip() for line in raw_text.splitlines()]
 
     text = clean_extracted_lines(paragraphs)
@@ -398,177 +248,18 @@ def extract_1to1_caption(soup):
     return text
 
 
-def scrape_via_embed_plugin(context, target_url):
-    clean_url = target_url.split("?")[0].strip()
-    embed_url = f"https://www.facebook.com/plugins/post.php?href={quote(clean_url, safe='')}&show_text=true&width=750"
-    print(f"Scraping post via Embed Plugin: {clean_url}")
-    p = context.new_page()
-    try:
-        p.goto(embed_url, wait_until="domcontentloaded", timeout=35000)
-        time.sleep(2.5)
+def parse_single_article(page, article, resolved_page_url):
+    expand_all_see_more(page, article)
 
-        soup = BeautifulSoup(p.content(), "html.parser")
-        is_video = bool(
-            "/reel/" in clean_url
-            or "/videos/" in clean_url
-            or soup.find("video")
-            or soup.find("a", href=re.compile(r"/videos/|/reel/"))
-        )
-        video_url = clean_url if is_video else None
-        image_urls = [] if is_video else extract_hd_images_from_embed_or_article(soup, clean_url)
-        caption = extract_1to1_caption(soup)
+    post_html = article.inner_html()
+    soup = BeautifulSoup(post_html, "html.parser")
 
-        if not caption:
-            crawler_desc, _ = fetch_full_post_via_crawler(clean_url)
-            if crawler_desc:
-                caption = crawler_desc
-
-        if caption or image_urls or video_url:
-            norm_t = clean_alphanumeric(caption)
-            return {
-                "id": normalize_fb_url(clean_url),
-                "text_hash": hashlib.sha256(norm_t[:80].encode("utf-8")).hexdigest()[:12] if norm_t else "",
-                "norm_text": norm_t[:60],
-                "url": clean_url,
-                "text": caption,
-                "images": image_urls,
-                "video_url": video_url
-            }
-    except Exception as e:
-        print(f"Embed plugin warning: {e}")
-    finally:
-        p.close()
-    return None
-
-
-def scrape_page_timeline_plugin(context, page_url):
-    clean_page = page_url.split("?")[0].strip()
-    plugin_url = (
-        f"https://www.facebook.com/plugins/page.php?"
-        f"href={quote(clean_page, safe='')}&tabs=timeline&width=500&height=1800&small_header=true&adapt_container_width=true"
-    )
-    print("Loading full chronological feed via Page Timeline Plugin...")
-    p = context.new_page()
-    collected = []
-    seen_ids = set()
-
-    try:
-        p.goto(plugin_url, wait_until="domcontentloaded", timeout=45000)
-        time.sleep(3.5)
-
-        for _ in range(5):
-            p.evaluate("""() => {
-                const scrollables = document.querySelectorAll('div.uiScrollableAreaWrap, div._2p3a, body');
-                for (const el of scrollables) {
-                    el.scrollTop += 1200;
-                }
-                window.scrollBy(0, 1200);
-            }""")
-            time.sleep(1.5)
-
-        soup = BeautifulSoup(p.content(), "html.parser")
-        post_cards = soup.find_all("div", class_=re.compile(r"\buserContentWrapper\b|\b_1dwg\b"))
-        print(f"Page Timeline Plugin returned {len(post_cards)} post card(s).")
-
-        for card in post_cards:
-            if len(collected) >= MAX_POSTS_TO_CHECK:
-                break
-
-            card_top_text = card.get_text(" ", strip=True)[:80]
-            if any(pin in card_top_text for pin in ["Pinned Post", "置頂貼文", "已置頂"]):
-                continue
-
-            post_url = None
-            time_link = card.find("a", class_="_5pcq", href=True)
-            if time_link:
-                href = html.unescape(time_link["href"])
-                post_url = f"https://www.facebook.com{href}" if href.startswith("/") else href
-            else:
-                for a in card.find_all("a", href=True):
-                    href = html.unescape(a["href"])
-                    if any(k in href for k in ["/posts/", "/videos/", "/reel/", "story_fbid="]):
-                        post_url = f"https://www.facebook.com{href}" if href.startswith("/") else href
-                        break
-
-            if post_url and "story_fbid=" not in post_url:
-                post_url = post_url.split("?")[0]
-
-            post_id = normalize_fb_url(post_url) if post_url else None
-            if post_id and post_id in seen_ids:
-                continue
-
-            is_video = bool(
-                (post_url and ("/videos/" in post_url or "/reel/" in post_url))
-                or card.find("video")
-                or card.find("a", href=re.compile(r"/videos/|/reel/"))
-            )
-            video_url = None
-            if is_video:
-                video_url = post_url
-                for a in card.find_all("a", href=True):
-                    if "/videos/" in a["href"] or "/reel/" in a["href"]:
-                        vh = html.unescape(a["href"]).split("?")[0]
-                        video_url = f"https://www.facebook.com{vh}" if vh.startswith("/") else vh
-                        post_id = normalize_fb_url(video_url) or post_id
-                        break
-
-            image_urls = [] if is_video else extract_hd_images_from_embed_or_article(card, post_url)
-            caption = extract_1to1_caption(card)
-
-            if not caption and not image_urls and not video_url:
-                continue
-
-            norm_t = clean_alphanumeric(caption)
-            text_hash = hashlib.sha256(norm_t[:80].encode("utf-8")).hexdigest()[:12] if norm_t else ""
-            if not post_id:
-                post_id = text_hash or hashlib.sha256(str(time.time()).encode("utf-8")).hexdigest()[:16]
-
-            if post_id in seen_ids or (text_hash and text_hash in seen_ids):
-                continue
-
-            seen_ids.add(post_id)
-            if text_hash:
-                seen_ids.add(text_hash)
-
-            collected.append({
-                "id": post_id,
-                "text_hash": text_hash,
-                "norm_text": norm_t[:60],
-                "url": post_url or clean_page,
-                "text": caption,
-                "images": image_urls,
-                "video_url": video_url
-            })
-            print(f"  [Timeline #{len(collected)}] ID: {post_id} | HD Images: {len(image_urls)} | Video: {bool(video_url)} | Text: {caption[:30]}...")
-
-    except Exception as e:
-        print(f"Page Timeline Plugin note: {e}")
-    finally:
-        p.close()
-
-    return collected
-
-
-def parse_desktop_article(page, article, resolved_page_url):
-    try:
-        article.evaluate("""(root) => {
-            const buttons = root.querySelectorAll('div[role="button"], span[role="button"]');
-            for (const btn of buttons) {
-                const txt = (btn.innerText || '').trim().toLowerCase();
-                if (['see more', '查看更多', '顯示更多', '更多'].includes(txt)) { btn.click(); }
-            }
-        }""")
-        time.sleep(0.8)
-    except Exception:
-        pass
-
-    soup = BeautifulSoup(article.inner_html(), "html.parser")
     post_url = None
     post_id = None
     for a in soup.find_all("a", href=True):
-        href = html.unescape(a["href"])
-        if any(p in href for p in ["/posts/", "/permalink/", "story_fbid=", "/videos/", "/reel/"]):
-            clean_href = href.split("?")[0] if "story_fbid=" not in href else href.split("&")[0]
+        href = a["href"]
+        if any(p in href for p in ["/posts/", "/permalink/", "story_fbid=", "/videos/", "/reel/", "/photos/", "fbid="]):
+            clean_href = href.split("?")[0] if ("story_fbid=" not in href and "fbid=" not in href) else href.split("&")[0]
             if clean_href.startswith("/"):
                 clean_href = f"https://www.facebook.com{clean_href}"
             post_url = clean_href
@@ -580,18 +271,25 @@ def parse_desktop_article(page, article, resolved_page_url):
         video_url = post_url or resolved_page_url
         for a in soup.find_all("a", href=True):
             if "/videos/" in a["href"] or "/reel/" in a["href"]:
-                v_href = html.unescape(a["href"]).split("?")[0]
+                v_href = a["href"].split("?")[0]
                 video_url = f"https://www.facebook.com{v_href}" if v_href.startswith("/") else v_href
                 post_id = normalize_fb_url(video_url) or post_id
                 break
 
-    image_urls = [] if video_url else extract_hd_images_from_embed_or_article(soup, post_url)
-    post_text = extract_1to1_caption(soup)
+    image_urls = []
+    if not video_url:
+        for img in soup.find_all("img", src=True):
+            src = img["src"]
+            if is_valid_post_image(src, img.get("width"), img.get("height")):
+                if src not in image_urls:
+                    image_urls.append(src)
+
+    post_text = extract_1to1_caption(soup, allow_fallback_root=True)
 
     norm_text = clean_alphanumeric(post_text)
     text_fingerprint = hashlib.sha256(norm_text[:80].encode("utf-8")).hexdigest()[:12] if norm_text else ""
     if not post_id:
-        post_id = text_fingerprint or hashlib.sha256(str(time.time()).encode("utf-8")).hexdigest()[:16]
+        post_id = text_fingerprint or hashlib.sha256((image_urls[0] if image_urls else str(time.time())).encode("utf-8")).hexdigest()[:16]
 
     return {
         "id": post_id,
@@ -604,106 +302,180 @@ def parse_desktop_article(page, article, resolved_page_url):
     }
 
 
+def scrape_via_embed_plugin(context, target_url):
+    """Uses Facebook's official public Post Embed endpoint (/plugins/post.php) which bypasses guest login walls."""
+    clean_url = target_url.split("?")[0].strip()
+    embed_url = f"https://www.facebook.com/plugins/post.php?href={quote(clean_url, safe='')}&show_text=true&width=500"
+    print(f"Scraping via Embed Plugin endpoint: {embed_url}")
+    p = context.new_page()
+    try:
+        p.goto(embed_url, wait_until="domcontentloaded", timeout=35000)
+        time.sleep(3)
+        expand_all_see_more(p)
+
+        soup = BeautifulSoup(p.content(), "html.parser")
+        image_urls = []
+        for img in soup.find_all("img", src=True):
+            src = img["src"]
+            if is_valid_post_image(src, img.get("width"), img.get("height")) and src not in image_urls:
+                image_urls.append(src)
+
+        # In embed view, caption is inside class _5pbx userContent or p tags
+        msg_div = (
+            soup.find("div", class_=re.compile(r"userContent|_5pbx"))
+            or soup.find("div", {"data-ad-preview": "message"})
+        )
+        caption = ""
+        if msg_div:
+            prepare_dom_for_1to1_text(msg_div)
+            raw_lines = [line.strip() for line in "".join(msg_div.strings).splitlines()]
+            caption = clean_extracted_lines(raw_lines)
+
+        if caption or image_urls:
+            norm_t = clean_alphanumeric(caption)
+            return {
+                "id": normalize_fb_url(clean_url),
+                "text_hash": hashlib.sha256(norm_t[:80].encode("utf-8")).hexdigest()[:12] if norm_t else "",
+                "norm_text": norm_t[:60],
+                "url": clean_url,
+                "text": caption,
+                "images": image_urls,
+                "video_url": clean_url if ("/reel/" in clean_url or "/videos/" in clean_url) else None
+            }
+    except Exception as e:
+        print(f"Embed plugin scrape warning: {e}")
+    finally:
+        p.close()
+    return None
+
+
+def scrape_direct_post_url(context, target_url):
+    clean_target = target_url.split("?")[0].strip()
+    print(f"Directly scraping START_FROM post URL: {clean_target}")
+
+    # 1. Try Facebook Embed Plugin first (100% immune to login walls on public posts)
+    embed_result = scrape_via_embed_plugin(context, clean_target)
+    if embed_result and embed_result["text"] and "..." not in embed_result["text"][-8:] and embed_result["images"]:
+        print(f"Extracted full post via Embed Plugin! ID: {embed_result['id']} | Images: {len(embed_result['images'])}")
+        return embed_result
+
+    # 2. Try standard Playwright page load
+    p = context.new_page()
+    scraped_post = None
+    try:
+        p.goto(clean_target, wait_until="domcontentloaded", timeout=45000)
+        time.sleep(4)
+        dismiss_login_popups(p)
+        expand_all_see_more(p)
+
+        current_url = p.url.split("?")[0]
+        if "login" not in current_url:
+            articles = p.locator('div[role="article"]').all()
+            if articles:
+                candidate = parse_single_article(p, articles[0], current_url)
+                if candidate["text"] and not is_login_wall_text(candidate["text"]):
+                    scraped_post = candidate
+
+        # Merge best text & images between embed_result and direct page
+        if embed_result:
+            if not scraped_post:
+                scraped_post = embed_result
+            else:
+                if len(embed_result["text"]) > len(scraped_post["text"]):
+                    scraped_post["text"] = embed_result["text"]
+                if len(embed_result["images"]) > len(scraped_post["images"]):
+                    scraped_post["images"] = embed_result["images"]
+
+        if scraped_post and (scraped_post["text"] or scraped_post["images"]):
+            print(f"Successfully extracted START_FROM post! ID: {scraped_post['id']} | Images: {len(scraped_post['images'])} | Text preview: {scraped_post['text'][:35]}...")
+            return scraped_post
+    except Exception as e:
+        print(f"Warning scraping START_FROM post directly: {e}")
+    finally:
+        p.close()
+
+    return embed_result
+
+
 def scrape_recent_fb_posts(page_url, start_from_url=None):
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         context = browser.new_context(
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            viewport={"width": 1440, "height": 1080},
-            device_scale_factor=2,
+            viewport={"width": 1280, "height": 1000},
             locale="zh-TW"
         )
 
+        if FB_COOKIES_JSON:
+            try:
+                context.add_cookies(prepare_playwright_cookies(FB_COOKIES_JSON))
+                print("Loaded FB_COOKIES_JSON into browser context.")
+            except Exception as e:
+                print(f"Cookie load warning: {e}")
+
         start_post_obj = None
         if start_from_url:
-            start_post_obj = scrape_via_embed_plugin(context, start_from_url)
-
-        collected_posts = scrape_page_timeline_plugin(context, page_url)
+            start_post_obj = scrape_direct_post_url(context, start_from_url)
 
         page = context.new_page()
-        try:
-            page.goto(page_url, wait_until="domcontentloaded", timeout=45000)
-            time.sleep(4)
+        print(f"Navigating to timeline: {page_url}...")
+        page.goto(page_url, wait_until="domcontentloaded", timeout=60000)
+        time.sleep(5)
+
+        resolved_page_url = page.url.split("?")[0]
+        dismiss_login_popups(page)
+
+        collected_posts = []
+        seen_keys = set()
+
+        for scroll_step in range(7):
+            dismiss_login_popups(page)
+            expand_all_see_more(page)
+
             articles = page.locator('div[role="article"]').all()
-            newest_desktop = []
-            for article in articles[:3]:
-                raw_text = article.inner_text(timeout=1500)
-                if any(w in "\n".join(raw_text.splitlines()[:3]) for w in ["Pinned post", "置頂貼文", "已置頂"]):
+            print(f"Scroll step {scroll_step + 1}: {len(articles)} article(s) in DOM.")
+            for article in articles:
+                if len(collected_posts) >= MAX_POSTS_TO_CHECK:
+                    break
+                try:
+                    raw_text = article.inner_text(timeout=1500)
+                    first_lines = "\n".join(raw_text.splitlines()[:3])
+                    if any(pin_word in first_lines for pin_word in ["Pinned post", "置頂貼文", "已置頂"]):
+                        continue
+
+                    post_data = parse_single_article(page, article, resolved_page_url)
+                    if is_login_wall_text(post_data["text"]) and not post_data["images"] and not post_data["video_url"]:
+                        continue
+                    if not post_data["text"] and not post_data["images"] and not post_data["video_url"]:
+                        continue
+
+                    dedup_key = post_data["text_hash"] or post_data["id"]
+                    if dedup_key in seen_keys or post_data["id"] in seen_keys:
+                        continue
+
+                    seen_keys.add(dedup_key)
+                    seen_keys.add(post_data["id"])
+                    collected_posts.append(post_data)
+                    print(f"  [Timeline #{len(collected_posts)}] ID: {post_data['id']} | Images: {len(post_data['images'])} | Text: {post_data['text'][:30]}...")
+                except Exception:
                     continue
-                post_data = parse_desktop_article(page, article, page_url.split("?")[0])
-                if not post_data["text"] and not post_data["images"] and not post_data["video_url"]:
-                    continue
-                if not any(is_same_post(post_data, existing) for existing in collected_posts):
-                    newest_desktop.append(post_data)
-            if newest_desktop:
-                collected_posts = newest_desktop + collected_posts
-        except Exception as e:
-            print(f"Desktop top-post check note: {e}")
-        finally:
-            page.close()
+
+            if len(collected_posts) >= MAX_POSTS_TO_CHECK:
+                break
+            page.mouse.wheel(0, 1100)
+            page.evaluate("window.scrollBy(0, 1100)")
+            time.sleep(2.0)
 
         browser.close()
 
     return collected_posts, start_post_obj
 
 
-def post_to_discord_with_retry(url, json_payload=None, files_payload=None, timeout=30):
-    """Handles Discord HTTP 429 rate limits automatically without crashing."""
-    for attempt in range(4):
-        if files_payload is not None:
-            # Reset BytesIO stream pointers before each attempt
-            for _, file_tuple in files_payload.items():
-                file_tuple[1].seek(0)
-            r = requests.post(url, files=files_payload, timeout=timeout)
-        else:
-            r = requests.post(url, json=json_payload, timeout=timeout)
-
-        if r.status_code == 429:
-            retry_after = 2.5
-            try:
-                retry_after = float(r.json().get("retry_after", 2.5)) + 0.5
-            except Exception:
-                pass
-            print(f"Discord rate limit hit (429). Waiting {retry_after:.1f}s before retry...")
-            time.sleep(retry_after)
-            continue
-
-        r.raise_for_status()
-        return r
-    raise RuntimeError("Failed to send message to Discord after multiple retries.")
-
-
-def split_text_safely(text, max_len=1900):
-    """Splits text along newline boundaries so URLs and words are never cut in half."""
-    if len(text) <= max_len:
-        return [text]
-    chunks = []
-    current = []
-    current_len = 0
-    for line in text.splitlines():
-        if len(line) > max_len:
-            if current:
-                chunks.append("\n".join(current))
-                current = []
-                current_len = 0
-            for i in range(0, len(line), max_len):
-                chunks.append(line[i:i + max_len])
-        elif current_len + len(line) + 1 > max_len:
-            chunks.append("\n".join(current))
-            current = [line]
-            current_len = len(line)
-        else:
-            current.append(line)
-            current_len += len(line) + 1
-    if current:
-        chunks.append("\n".join(current))
-    return chunks
-
-
 def send_to_discord(post, is_first=True):
+    # If this is the 2nd+ post in a multi-post batch, send a standalone divider line first
     if not is_first:
-        post_to_discord_with_retry(TARGET_WEBHOOK, json_payload={"content": "---", "flags": 4}, timeout=15)
-        time.sleep(0.5)
+        requests.post(TARGET_WEBHOOK, json={"content": "---", "flags": 4}, timeout=15)
+        time.sleep(0.4)
 
     lines = []
     if post["text"] and not is_login_wall_text(post["text"]):
@@ -717,12 +489,14 @@ def send_to_discord(post, is_first=True):
     full_text = "\n\n".join(lines).strip()
 
     if full_text:
-        for chunk in split_text_safely(full_text, max_len=1900):
-            post_to_discord_with_retry(
-                TARGET_WEBHOOK,
-                json_payload={"content": chunk, "flags": 4},
-                timeout=20
-            )
+        for start_idx in range(0, len(full_text), 1950):
+            chunk = full_text[start_idx:start_idx + 1950]
+            payload = {
+                "content": chunk,
+                "flags": 4  # 4 = SUPPRESS_EMBEDS
+            }
+            r = requests.post(TARGET_WEBHOOK, json=payload, timeout=20)
+            r.raise_for_status()
             time.sleep(0.5)
         print(f"Sent text message for post {post['id']} to Discord.")
 
@@ -733,44 +507,25 @@ def send_to_discord(post, is_first=True):
     downloaded_files = []
     for idx, img_url in enumerate(images):
         try:
-            img_resp = requests.get(img_url, headers=BROWSER_HEADERS, timeout=25)
+            img_resp = requests.get(img_url, timeout=15)
             if img_resp.status_code == 200 and len(img_resp.content) > 1500:
-                content_type = img_resp.headers.get("Content-Type", "image/jpeg")
-                ext = "png" if "png" in content_type else "jpg"
-                downloaded_files.append((f"image_{idx + 1}.{ext}", img_resp.content, content_type))
-                print(f"  Downloaded HD image #{idx + 1} ({len(img_resp.content) // 1024} KB)")
+                downloaded_files.append((f"image_{idx + 1}.jpg", img_resp.content))
         except Exception as e:
             print(f"Warning: Failed to download image #{idx + 1}: {e}")
 
     if not downloaded_files:
         return
 
-    # Group into batches of max 10 images AND max 7.5 MB per request to avoid Discord HTTP 413 Payload Too Large
-    MAX_BATCH_BYTES = int(7.5 * 1024 * 1024)
-    batches = []
-    current_batch = []
-    current_bytes = 0
-
-    for item in downloaded_files:
-        item_size = len(item[1])
-        if current_batch and (len(current_batch) >= 10 or current_bytes + item_size > MAX_BATCH_BYTES):
-            batches.append(current_batch)
-            current_batch = [item]
-            current_bytes = item_size
-        else:
-            current_batch.append(item)
-            current_bytes += item_size
-    if current_batch:
-        batches.append(current_batch)
-
-    for batch in batches:
+    batch_size = 10
+    for batch_start in range(0, len(downloaded_files), batch_size):
+        batch = downloaded_files[batch_start:batch_start + batch_size]
         files_payload = {
-            f"file{i}": (filename, io.BytesIO(raw_bytes), mime)
-            for i, (filename, raw_bytes, mime) in enumerate(batch)
+            f"file{i}": (filename, io.BytesIO(raw_bytes), "image/jpeg")
+            for i, (filename, raw_bytes) in enumerate(batch)
         }
-        post_to_discord_with_retry(TARGET_WEBHOOK, files_payload=files_payload, timeout=60)
-        print(f"Uploaded {len(batch)} HD image(s) in a single Discord message.")
-        time.sleep(0.8)
+        r_img = requests.post(TARGET_WEBHOOK, files=files_payload, timeout=60)
+        r_img.raise_for_status()
+        print(f"Uploaded {len(batch)} image(s) in a single Discord message.")
 
 
 if __name__ == "__main__":
@@ -791,18 +546,20 @@ if __name__ == "__main__":
         matched_index = None
         if start_post_obj:
             for idx, p in enumerate(posts):
-                if is_same_post(p, start_post_obj):
+                if (
+                    p["id"] == start_post_obj["id"]
+                    or (p["text_hash"] and p["text_hash"] == start_post_obj["text_hash"])
+                    or (start_post_obj["norm_text"] and start_post_obj["norm_text"][:20] in p["norm_text"])
+                ):
                     matched_index = idx
                     break
 
         if matched_index is not None:
-            print(f"Matched START_FROM post on timeline at position #{matched_index + 1}! Sending all {matched_index + 1} posts in chronological order.")
+            print(f"Matched START_FROM post on timeline at position #{matched_index + 1}!")
             posts_to_send = list(reversed(posts[:matched_index + 1]))
-            if start_post_obj and len(start_post_obj["images"]) >= len(posts_to_send[0]["images"]):
-                posts_to_send[0] = start_post_obj
         elif start_post_obj and (start_post_obj["text"] or start_post_obj["images"]):
             print("Combining directly-scraped START_FROM post with timeline posts...")
-            remaining = [p for p in reversed(posts) if not is_same_post(p, start_post_obj)]
+            remaining = [p for p in reversed(posts) if p["id"] != start_post_obj["id"]]
             posts_to_send = [start_post_obj] + remaining
         else:
             posts_to_send = list(reversed(posts))
@@ -826,8 +583,9 @@ if __name__ == "__main__":
             if start_post_obj["text_hash"]:
                 seen_ids.append(start_post_obj["text_hash"])
         for p in reversed(posts):
-            seen_ids.append(p["id"])
-            if p["text_hash"]:
+            if p["id"] not in seen_ids:
+                seen_ids.append(p["id"])
+            if p["text_hash"] and p["text_hash"] not in seen_ids:
                 seen_ids.append(p["text_hash"])
         save_state(seen_ids)
     else:
