@@ -232,4 +232,460 @@ def prepare_dom_for_1to1_text(soup_element):
 
     for a in soup_element.find_all("a", href=True):
         href = a["href"]
-        if "l.facebook.com/l
+        if "l.facebook.com/l.php?u=" in href:
+            parsed = parse_qs(urlparse(href).query)
+            if "u" in parsed:
+                a.string = unquote(parsed["u"][0])
+
+    for br in soup_element.find_all("br"):
+        br.replace_with(NavigableString("\n"))
+
+    for p_tag in soup_element.find_all("p"):
+        p_tag.append(NavigableString("\n\n"))
+
+
+def clean_extracted_lines(lines):
+    cleaned = []
+    for line in lines:
+        line = re.sub(
+            r"\s*(?:\.{2,}|…+)?\s*(?:See less|顯示較少|See more|查看更多|顯示更多)\d*\s*$",
+            "",
+            line,
+            flags=re.IGNORECASE
+        ).rstrip()
+        line = re.sub(r"^燕雲十六聲\s*\d+\s*(?:小時|分鐘|天|週|小時前|分鐘前|天前)前?\s*", "", line).strip()
+        stripped = line.strip()
+
+        if stripped and is_login_wall_text(stripped):
+            continue
+        if stripped.lower() in UI_STOP_PHRASES:
+            break
+        if any(err in stripped for err in [
+            "很抱歉，播放此影片時發生問題",
+            "Trouble playing this video",
+            "所有心情：",
+            "在 Facebook 上查看貼文"
+        ]):
+            break
+        if re.fullmatch(r"\d+(\.\d+)?[KMW萬]?", stripped):
+            continue
+
+        cleaned.append(stripped)
+
+    result = "\n".join(cleaned).strip()
+    result = re.sub(r"\n{3,}", "\n\n", result)
+    return result
+
+
+def extract_1to1_caption(soup):
+    msg_container = (
+        soup.find("div", {"data-ad-preview": "message"})
+        or soup.find("div", {"data-ad-comet-preview": "message"})
+        or soup.find("div", {"data-ad-rendering-role": "story_message"})
+        or soup.find("div", class_=re.compile(r"\buserContent\b"))
+        or soup.find("div", class_="_5pbx")
+    )
+
+    if not msg_container:
+        return ""
+
+    container_copy = BeautifulSoup(str(msg_container), "html.parser")
+    prepare_dom_for_1to1_text(container_copy)
+
+    paragraphs = []
+    leaf_divs = []
+    for div in container_copy.find_all("div", {"dir": "auto"}):
+        if not div.find("div", {"dir": "auto"}):
+            leaf_divs.append(div)
+
+    if leaf_divs:
+        for idx, div in enumerate(leaf_divs):
+            block_text = "".join(div.strings).strip()
+            if not block_text:
+                continue
+
+            prev_sib = div.find_previous_sibling()
+            has_spacer_before = False
+            if prev_sib and prev_sib.name == "div" and not prev_sib.get_text(strip=True):
+                has_spacer_before = True
+            elif idx > 0 and div.parent != leaf_divs[idx - 1].parent:
+                has_spacer_before = True
+
+            if has_spacer_before and paragraphs:
+                paragraphs.append("")
+            paragraphs.append(block_text)
+    else:
+        raw_text = "".join(container_copy.strings)
+        paragraphs = [line.strip() for line in raw_text.splitlines()]
+
+    text = clean_extracted_lines(paragraphs)
+    if is_login_wall_text(text):
+        return ""
+    return text
+
+
+def scrape_via_embed_plugin(context, target_url):
+    clean_url = target_url.split("?")[0].strip()
+    embed_url = f"https://www.facebook.com/plugins/post.php?href={quote(clean_url, safe='')}&show_text=true&width=750"
+    print(f"Scraping post via Embed Plugin: {clean_url}")
+    p = context.new_page()
+    try:
+        p.goto(embed_url, wait_until="domcontentloaded", timeout=35000)
+        time.sleep(2.5)
+
+        soup = BeautifulSoup(p.content(), "html.parser")
+        is_video = bool(
+            "/reel/" in clean_url
+            or "/videos/" in clean_url
+            or soup.find("video")
+            or soup.find("a", href=re.compile(r"/videos/|/reel/"))
+        )
+        video_url = clean_url if is_video else None
+        image_urls = [] if is_video else extract_hd_images_from_container(soup)
+        caption = extract_1to1_caption(soup)
+
+        if not caption:
+            try:
+                r = requests.get(clean_url, headers=CRAWLER_HEADERS, timeout=15)
+                if r.status_code == 200:
+                    csoup = BeautifulSoup(r.text, "html.parser")
+                    meta_desc = csoup.find("meta", {"property": "og:description"})
+                    if meta_desc and meta_desc.get("content"):
+                        caption = html.unescape(meta_desc["content"]).strip()
+            except Exception:
+                pass
+
+        if caption or image_urls or video_url:
+            norm_t = clean_alphanumeric(caption)
+            return {
+                "id": normalize_fb_url(clean_url),
+                "text_hash": hashlib.sha256(norm_t[:80].encode("utf-8")).hexdigest()[:12] if norm_t else "",
+                "norm_text": norm_t[:60],
+                "url": clean_url,
+                "text": caption,
+                "images": image_urls,
+                "video_url": video_url
+            }
+    except Exception as e:
+        print(f"Embed plugin warning: {e}")
+    finally:
+        p.close()
+    return None
+
+
+def scrape_page_timeline_plugin(context, page_url):
+    clean_page = page_url.split("?")[0].strip()
+    plugin_url = (
+        f"https://www.facebook.com/plugins/page.php?"
+        f"href={quote(clean_page, safe='')}&tabs=timeline&width=500&height=1800&small_header=true&adapt_container_width=true"
+    )
+    print("Loading full chronological feed via Page Timeline Plugin...")
+    p = context.new_page()
+    collected = []
+    seen_ids = set()
+
+    try:
+        p.goto(plugin_url, wait_until="domcontentloaded", timeout=45000)
+        time.sleep(3.5)
+
+        for _ in range(5):
+            p.evaluate("""() => {
+                const scrollables = document.querySelectorAll('div.uiScrollableAreaWrap, div._2p3a, body');
+                for (const el of scrollables) {
+                    el.scrollTop += 1200;
+                }
+                window.scrollBy(0, 1200);
+            }""")
+            time.sleep(1.5)
+
+        soup = BeautifulSoup(p.content(), "html.parser")
+        post_cards = soup.find_all("div", class_=re.compile(r"\buserContentWrapper\b|\b_1dwg\b"))
+        print(f"Page Timeline Plugin returned {len(post_cards)} post card(s).")
+
+        for card in post_cards:
+            if len(collected) >= MAX_POSTS_TO_CHECK:
+                break
+
+            card_top_text = card.get_text(" ", strip=True)[:80]
+            if any(pin in card_top_text for pin in ["Pinned Post", "置頂貼文", "已置頂"]):
+                continue
+
+            post_url = None
+            time_link = card.find("a", class_="_5pcq", href=True)
+            if time_link:
+                href = html.unescape(time_link["href"])
+                post_url = f"https://www.facebook.com{href}" if href.startswith("/") else href
+            else:
+                for a in card.find_all("a", href=True):
+                    href = html.unescape(a["href"])
+                    if any(k in href for k in ["/posts/", "/videos/", "/reel/", "story_fbid="]):
+                        post_url = f"https://www.facebook.com{href}" if href.startswith("/") else href
+                        break
+
+            if post_url and "story_fbid=" not in post_url:
+                post_url = post_url.split("?")[0]
+
+            post_id = normalize_fb_url(post_url) if post_url else None
+            if post_id and post_id in seen_ids:
+                continue
+
+            is_video = bool(
+                (post_url and ("/videos/" in post_url or "/reel/" in post_url))
+                or card.find("video")
+                or card.find("a", href=re.compile(r"/videos/|/reel/"))
+            )
+            video_url = None
+            if is_video:
+                video_url = post_url
+                for a in card.find_all("a", href=True):
+                    if "/videos/" in a["href"] or "/reel/" in a["href"]:
+                        vh = html.unescape(a["href"]).split("?")[0]
+                        video_url = f"https://www.facebook.com{vh}" if vh.startswith("/") else vh
+                        post_id = normalize_fb_url(video_url) or post_id
+                        break
+
+            image_urls = [] if is_video else extract_hd_images_from_container(card)
+            caption = extract_1to1_caption(card)
+
+            if not caption and not image_urls and not video_url:
+                continue
+
+            norm_t = clean_alphanumeric(caption)
+            text_hash = hashlib.sha256(norm_t[:80].encode("utf-8")).hexdigest()[:12] if norm_t else ""
+            if not post_id:
+                post_id = text_hash or hashlib.sha256(str(time.time()).encode("utf-8")).hexdigest()[:16]
+
+            if post_id in seen_ids or (text_hash and text_hash in seen_ids):
+                continue
+
+            seen_ids.add(post_id)
+            if text_hash:
+                seen_ids.add(text_hash)
+
+            collected.append({
+                "id": post_id,
+                "text_hash": text_hash,
+                "norm_text": norm_t[:60],
+                "url": post_url or clean_page,
+                "text": caption,
+                "images": image_urls,
+                "video_url": video_url
+            })
+            print(f"  [Timeline #{len(collected)}] ID: {post_id} | HD Images: {len(image_urls)} | Video: {bool(video_url)} | Text: {caption[:30]}...")
+
+    except Exception as e:
+        print(f"Page Timeline Plugin note: {e}")
+    finally:
+        p.close()
+
+    return collected
+
+
+def scrape_recent_fb_posts(page_url, start_from_url=None):
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            viewport={"width": 1440, "height": 1080},
+            device_scale_factor=2,
+            locale="zh-TW"
+        )
+
+        start_post_obj = None
+        if start_from_url:
+            start_post_obj = scrape_via_embed_plugin(context, start_from_url)
+
+        collected_posts = scrape_page_timeline_plugin(context, page_url)
+        
+        # Keep context alive for tab image extraction during dispatch
+        browser_ctx = context
+        
+    return collected_posts, start_post_obj
+
+
+def post_to_discord_with_retry(url, json_payload=None, files_payload=None, timeout=30):
+    for attempt in range(4):
+        if files_payload is not None:
+            for _, file_tuple in files_payload.items():
+                file_tuple[1].seek(0)
+            r = requests.post(url, files=files_payload, timeout=timeout)
+        else:
+            r = requests.post(url, json=json_payload, timeout=timeout)
+
+        if r.status_code == 429:
+            retry_after = 2.5
+            try:
+                retry_after = float(r.json().get("retry_after", 2.5)) + 0.5
+            except Exception:
+                pass
+            time.sleep(retry_after)
+            continue
+
+        r.raise_for_status()
+        return r
+    raise RuntimeError("Failed to send message to Discord after multiple retries.")
+
+
+def split_text_safely(text, max_len=1900):
+    if len(text) <= max_len:
+        return [text]
+    chunks = []
+    current = []
+    current_len = 0
+    for line in text.splitlines():
+        if len(line) > max_len:
+            if current:
+                chunks.append("\n".join(current))
+                current = []
+                current_len = 0
+            for i in range(0, len(line), max_len):
+                chunks.append(line[i:i + max_len])
+        elif current_len + len(line) + 1 > max_len:
+            chunks.append("\n".join(current))
+            current = [line]
+            current_len = len(line)
+        else:
+            current.append(line)
+            current_len += len(line) + 1
+    if current:
+        chunks.append("\n".join(current))
+    return chunks
+
+
+def send_to_discord(context, post, is_first=True):
+    if not is_first:
+        post_to_discord_with_retry(TARGET_WEBHOOK, json_payload={"content": "---", "flags": 4}, timeout=15)
+        time.sleep(0.5)
+
+    lines = []
+    if post["text"] and not is_login_wall_text(post["text"]):
+        lines.append(post["text"])
+
+    if post["video_url"]:
+        lines.append(f"🎥 **Watch Video:** <{post['video_url']}>")
+    elif post["url"]:
+        lines.append(f"🔗 **Post Link:** <{post['url']}>")
+
+    full_text = "\n\n".join(lines).strip()
+
+    if full_text:
+        for chunk in split_text_safely(full_text, max_len=1900):
+            post_to_discord_with_retry(
+                TARGET_WEBHOOK,
+                json_payload={"content": chunk, "flags": 4},
+                timeout=20
+            )
+            time.sleep(0.5)
+        print(f"Sent text message for post {post['id']} to Discord.")
+
+    images = post.get("images", [])
+    if not images:
+        return
+
+    # Use the new tab-opening method to resolve master resolution in browser tabs
+    downloaded_files = extract_hd_images_via_tab(context, images)
+
+    if not downloaded_files:
+        return
+
+    MAX_BATCH_BYTES = int(7.5 * 1024 * 1024)
+    batches = []
+    current_batch = []
+    current_bytes = 0
+
+    for item in downloaded_files:
+        item_size = len(item[1])
+        if current_batch and (len(current_batch) >= 10 or current_bytes + item_size > MAX_BATCH_BYTES):
+            batches.append(current_batch)
+            current_batch = [item]
+            current_bytes = item_size
+        else:
+            current_batch.append(item)
+            current_bytes += item_size
+    if current_batch:
+        batches.append(current_batch)
+
+    for batch in batches:
+        files_payload = {
+            f"file{i}": (filename, io.BytesIO(raw_bytes), mime)
+            for i, (filename, raw_bytes, mime) in enumerate(batch)
+        }
+        post_to_discord_with_retry(TARGET_WEBHOOK, files_payload=files_payload, timeout=60)
+        print(f"Uploaded {len(batch)} HD tab-resolved image(s) in a single Discord message.")
+        time.sleep(0.8)
+
+
+if __name__ == "__main__":
+    state_lines = load_state()
+    start_from_url = None
+    if len(state_lines) == 1 and state_lines[0].startswith("START_FROM:"):
+        start_from_url = state_lines[0].replace("START_FROM:", "", 1).strip()
+        seen_ids = []
+    else:
+        seen_ids = state_lines
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            viewport={"width": 1440, "height": 1080},
+            device_scale_factor=2,
+            locale="zh-TW"
+        )
+
+        start_post_obj = None
+        if start_from_url:
+            start_post_obj = scrape_via_embed_plugin(context, start_from_url)
+
+        posts = scrape_page_timeline_plugin(context, FB_PAGE_URL)
+        print(f"Collected {len(posts)} unique non-pinned posts from timeline.")
+
+        posts_to_send = []
+
+        if start_from_url:
+            matched_index = None
+            if start_post_obj:
+                for idx, p_item in enumerate(posts):
+                    if is_same_post(p_item, start_post_obj):
+                        matched_index = idx
+                        break
+
+            if matched_index is not None:
+                print(f"Matched START_FROM post on timeline at position #{matched_index + 1}! Sending all {matched_index + 1} posts in chronological order.")
+                posts_to_send = list(reversed(posts[:matched_index + 1]))
+                if start_post_obj and len(start_post_obj["images"]) >= len(posts_to_send[0]["images"]):
+                    posts_to_send[0] = start_post_obj
+            elif start_post_obj and (start_post_obj["text"] or start_post_obj["images"]):
+                print("Combining directly-scraped START_FROM post with timeline posts...")
+                remaining = [p_item for p_item in reversed(posts) if not is_same_post(p_item, start_post_obj)]
+                posts_to_send = [start_post_obj] + remaining
+            else:
+                posts_to_send = list(reversed(posts))
+        elif not seen_ids:
+            posts_to_send = [posts[0]] if posts else []
+        else:
+            for p_item in posts:
+                if p_item["id"] in seen_ids or (p_item["text_hash"] and p_item["text_hash"] in seen_ids):
+                    break
+                posts_to_send.append(p_item)
+            posts_to_send.reverse()
+
+        if posts_to_send:
+            print(f"Dispatching {len(posts_to_send)} post(s) to Discord in chronological order...")
+            for idx, p_item in enumerate(posts_to_send):
+                send_to_discord(context, p_item, is_first=(idx == 0))
+                time.sleep(2)
+
+            if start_post_obj:
+                seen_ids.append(start_post_obj["id"])
+                if start_post_obj["text_hash"]:
+                    seen_ids.append(start_post_obj["text_hash"])
+            for p_item in reversed(posts):
+                seen_ids.append(p_item["id"])
+                if p_item["text_hash"]:
+                    seen_ids.append(p_item["text_hash"])
+            save_state(seen_ids)
+        else:
+            print("No new posts since last check.")
+
+        browser.close()
