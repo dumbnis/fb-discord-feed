@@ -5,7 +5,8 @@ import json
 import time
 import hashlib
 import requests
-from bs4 import BeautifulSoup
+from urllib.parse import unquote, urlparse, parse_qs
+from bs4 import BeautifulSoup, NavigableString
 from playwright.sync_api import sync_playwright
 
 FB_PAGE_URL = os.environ.get("FB_PAGE_URL", "").strip()
@@ -14,12 +15,20 @@ DISCORD_THREAD_ID = os.environ.get("DISCORD_THREAD_ID", "").strip()
 FB_COOKIES_JSON = os.environ.get("FB_COOKIES_JSON", "").strip()
 
 STATE_FILE = "last_post_id.txt"
-MAX_POSTS_TO_CHECK = 6  # Checks the top 6 non-pinned posts per run
+MAX_POSTS_TO_CHECK = 6
 TARGET_WEBHOOK = f"{DISCORD_WEBHOOK_URL}?thread_id={DISCORD_THREAD_ID}"
+
+# Exact Facebook UI strings to strip or stop at
+UI_STOP_PHRASES = {
+    "顯示較少", "see less", "查看更多", "see more", "顯示更多",
+    "很抱歉，播放此影片時發生問題。", "sorry, we're having trouble playing this video.",
+    "瞭解詳情", "learn more", "所有心情：", "all reactions:",
+    "讚", "like", "留言", "comment", "分享", "share", "發送", "send",
+    "最相關", "most relevant", "撰寫公開留言⋯⋯", "write a public comment..."
+}
 
 
 def load_state():
-    """Loads seen post IDs (or a START_FROM:<url> instruction)."""
     if not os.path.exists(STATE_FILE):
         return []
     with open(STATE_FILE, "r", encoding="utf-8") as f:
@@ -30,17 +39,14 @@ def load_state():
 
 
 def save_state(seen_ids):
-    """Saves up to the last 30 seen post IDs so we never double-post."""
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         f.write("\n".join(seen_ids[-30:]) + "\n")
 
 
 def normalize_fb_url(url):
-    """Extracts a canonical post identifier from a Facebook URL."""
     if not url:
         return ""
     url = url.strip()
-    # Match numeric IDs from /posts/, /videos/, /reel/, story_fbid=, or pfbid
     patterns = [
         r"(pfbid[A-Za-z0-9]+)",
         r"/reel/(\d+)",
@@ -53,12 +59,10 @@ def normalize_fb_url(url):
         m = re.search(pat, url)
         if m:
             return m.group(1)
-    clean = url.split("?")[0].rstrip("/")
-    return clean
+    return url.split("?")[0].rstrip("/")
 
 
 def is_valid_post_image(src, width=None, height=None):
-    """Filters out emojis, tiny avatars, and UI icons."""
     if not src or "scontent" not in src:
         return False
     blocked = ["emoji.php", "p50x50", "s50x50", "p36x36", "p40x40", "p60x60", "p100x100", "rsrc.php"]
@@ -72,7 +76,6 @@ def is_valid_post_image(src, width=None, height=None):
 
 
 def dismiss_login_popups(page):
-    """Closes Facebook's unauthenticated login modal overlay if present."""
     try:
         page.evaluate("""() => {
             const closeBtns = document.querySelectorAll('div[aria-label="Close"], div[aria-label="關閉"], div[role="button"][aria-label="Close"]');
@@ -87,7 +90,6 @@ def dismiss_login_popups(page):
 
 
 def expand_all_see_more(page, container_element=None):
-    """Clicks 'See more' / '查看更多' / '顯示更多' via JS without navigating away."""
     try:
         target = container_element if container_element else page
         target.evaluate("""(root) => {
@@ -101,39 +103,107 @@ def expand_all_see_more(page, container_element=None):
                 }
             }
         }""")
-        time.sleep(1.2)
+        time.sleep(1.0)
     except Exception:
         pass
 
 
-def extract_clean_text_from_soup(soup):
-    """Extracts full post text while removing trailing 'See more' artifacts."""
-    text_blocks = []
-    # Check both dir="auto" divs and span blocks used in Reels/Watch captions
-    candidates = soup.find_all(["div", "span"], {"dir": "auto"})
-    for el in candidates:
-        if el.find(["div", "span"], {"dir": "auto"}):
+def prepare_dom_for_1to1_text(soup_element):
+    """Converts Facebook emoji <img> tags back to real Unicode emojis and unwraps shortened links."""
+    # 1. Replace <img alt="🎉"> with the actual emoji text
+    for img in soup_element.find_all("img"):
+        alt = img.get("alt", "")
+        src = img.get("src", "")
+        if alt and ("emoji.php" in src or len(alt) <= 4):
+            img.replace_with(NavigableString(alt))
+        else:
+            img.decompose()
+
+    # 2. Replace l.facebook.com redirect links with clean original URLs
+    for a in soup_element.find_all("a", href=True):
+        href = a["href"]
+        if "l.facebook.com/l.php?u=" in href:
+            parsed = parse_qs(urlparse(href).query)
+            if "u" in parsed:
+                a.string = unquote(parsed["u"][0])
+
+    # 3. Convert <br> tags to newline characters
+    for br in soup_element.find_all("br"):
+        br.replace_with(NavigableString("\n"))
+
+
+def clean_extracted_lines(lines):
+    """Removes UI buttons (Show less, Like, Comment, reaction counts, video error banners) while keeping 1:1 paragraph spacing."""
+    cleaned = []
+    for line in lines:
+        # Remove inline trailing "See less" / "顯示較少" / "See more" / "查看更多" attached to the last hashtag line
+        line = re.sub(r"\s*(See less|顯示較少|See more|查看更多|顯示更多)\s*$", "", line, flags=re.IGNORECASE).rstrip()
+        stripped = line.strip()
+
+        # Stop immediately if we hit the video error banner or reaction/comment footer
+        if stripped.lower() in UI_STOP_PHRASES:
+            break
+        if any(err in stripped for err in ["很抱歉，播放此影片時發生問題", "Trouble playing this video", "所有心情："]):
+            break
+        # Skip standalone numeric reaction/share counts at the bottom
+        if re.fullmatch(r"\d+(\.\d+)?[KMW萬]?", stripped):
             continue
-        # Convert <a href="..."> links inside text to full URLs if Facebook shortened display text
-        for a in el.find_all("a", href=True):
-            href = a["href"]
-            if "l.facebook.com/l.php?u=" in href:
-                from urllib.parse import unquote, urlparse, parse_qs
-                parsed = parse_qs(urlparse(href).query)
-                if "u" in parsed:
-                    a.string = unquote(parsed["u"][0])
 
-        raw = el.get_text(separator="\n", strip=True)
-        # Strip trailing "... See more" or "…查看更多"
-        raw = re.sub(r"(\.\.\.|…)?\s*(See more|查看更多|顯示更多)\s*$", "", raw, flags=re.IGNORECASE).strip()
-        if raw and raw not in text_blocks:
-            text_blocks.append(raw)
+        cleaned.append(stripped)
 
-    return "\n\n".join(text_blocks).strip()
+    # Collapse 3+ consecutive empty lines down to a single empty line
+    result = "\n".join(cleaned).strip()
+    result = re.sub(r"\n{3,}", "\n\n", result)
+    return result
+
+
+def extract_1to1_caption(soup):
+    """Extracts the 1:1 post caption with exact line spacing, emojis, and zero UI footer noise."""
+    # Priority 1: Use Facebook's dedicated message container if present
+    msg_container = (
+        soup.find("div", {"data-ad-preview": "message"})
+        or soup.find("div", {"data-ad-comet-preview": "message"})
+        or soup.find("div", {"data-ad-rendering-role": "story_message"})
+    )
+
+    target_root = msg_container if msg_container else soup
+    prepare_dom_for_1to1_text(target_root)
+
+    # Collect leaf dir="auto" divs (each leaf div in FB represents one visual paragraph/block)
+    paragraphs = []
+    leaf_divs = []
+    for div in target_root.find_all("div", {"dir": "auto"}):
+        if not div.find("div", {"dir": "auto"}):
+            leaf_divs.append(div)
+
+    if leaf_divs:
+        for idx, div in enumerate(leaf_divs):
+            # Join inline spans/links on the SAME line with "" instead of "\n" so hashtags & emojis stay inline!
+            block_text = "".join(div.strings).strip()
+            if not block_text:
+                continue
+
+            # Check if this div was preceded by an empty spacer div in Facebook's DOM (indicating an intentional blank line)
+            prev_sib = div.find_previous_sibling()
+            has_spacer_before = False
+            if prev_sib and prev_sib.name == "div" and not prev_sib.get_text(strip=True):
+                has_spacer_before = True
+            elif idx > 0 and div.parent != leaf_divs[idx - 1].parent:
+                # Different parent wrapper in Facebook's message DOM indicates a paragraph break (blank line)
+                has_spacer_before = True
+
+            if has_spacer_before and paragraphs:
+                paragraphs.append("")
+            paragraphs.append(block_text)
+    else:
+        # Fallback if no dir="auto" divs (e.g., plain text node)
+        raw_text = "".join(target_root.strings)
+        paragraphs = [line.strip() for line in raw_text.splitlines()]
+
+    return clean_extracted_lines(paragraphs)
 
 
 def parse_single_article(page, article, resolved_page_url):
-    """Extracts ID, URL, full text, images, and video from a timeline article."""
     expand_all_see_more(page, article)
 
     post_html = article.inner_html()
@@ -152,34 +222,7 @@ def parse_single_article(page, article, resolved_page_url):
             post_id = normalize_fb_url(clean_href)
             break
 
-    # 2. Extract Post Text
-    post_text = extract_clean_text_from_soup(soup)
-
-    # 3. Detect if caption was STILL truncated on timeline (e.g. Reel post "1... See more")
-    # If truncated and we have a post_url, open the post URL in a secondary tab to grab the full text
-    if ("..." in post_text[-15:] or len(post_text) < 25) and post_url:
-        try:
-            detail_page = page.context.new_page()
-            detail_page.goto(post_url, wait_until="domcontentloaded", timeout=30000)
-            time.sleep(3)
-            dismiss_login_popups(detail_page)
-            expand_all_see_more(detail_page)
-            detail_soup = BeautifulSoup(detail_page.content(), "html.parser")
-            # Try meta description first (Facebook puts full untruncated Reel/Post caption in og:description / meta description)
-            meta_desc = detail_soup.find("meta", {"property": "og:description"}) or detail_soup.find("meta", {"name": "description"})
-            full_candidate = ""
-            if meta_desc and meta_desc.get("content"):
-                full_candidate = meta_desc["content"].strip()
-            dom_candidate = extract_clean_text_from_soup(detail_soup)
-            if len(dom_candidate) > len(post_text) and len(dom_candidate) >= len(full_candidate):
-                post_text = dom_candidate
-            elif len(full_candidate) > len(post_text):
-                post_text = full_candidate
-            detail_page.close()
-        except Exception as e:
-            print(f"Detail page text expansion note: {e}")
-
-    # 4. Check for Videos / Reels
+    # 2. Check for Videos / Reels and Images BEFOREprepare_dom_for_1to1_text strips <img> tags
     video_url = None
     if soup.find("video") or (post_url and ("/videos/" in post_url or "/reel/" in post_url)):
         video_url = post_url or resolved_page_url
@@ -190,7 +233,6 @@ def parse_single_article(page, article, resolved_page_url):
                 post_id = normalize_fb_url(video_url) or post_id
                 break
 
-    # 5. Extract Dynamic Number of Images (0, 1, or Multiple)
     image_urls = []
     if not video_url:
         for img in soup.find_all("img", src=True):
@@ -199,10 +241,8 @@ def parse_single_article(page, article, resolved_page_url):
                 if src not in image_urls:
                     image_urls.append(src)
 
-        # Check for "+X" album overlay (5+ images)
         has_more_overlay = bool(re.search(r"\+\d+", soup.get_text()))
         if has_more_overlay and len(image_urls) >= 4 and post_url:
-            print("Detected +X multi-image gallery. Expanding photo viewer...")
             try:
                 album_page = page.context.new_page()
                 album_page.goto(post_url, wait_until="domcontentloaded", timeout=30000)
@@ -217,7 +257,31 @@ def parse_single_article(page, article, resolved_page_url):
             except Exception as e:
                 print(f"Album expansion note: {e}")
 
-    # Deterministic fallback ID using first 80 chars of text if URL was obfuscated
+    # 3. Extract 1:1 Post Text (with emojis and exact line breaks)
+    post_text = extract_1to1_caption(soup)
+
+    # 4. If caption was still truncated on timeline (e.g., "..."), fetch from post permalink or og:description
+    if ("..." in post_text[-15:] or len(post_text) < 25) and post_url:
+        try:
+            detail_page = page.context.new_page()
+            detail_page.goto(post_url, wait_until="domcontentloaded", timeout=30000)
+            time.sleep(3)
+            dismiss_login_popups(detail_page)
+            expand_all_see_more(detail_page)
+            detail_soup = BeautifulSoup(detail_page.content(), "html.parser")
+
+            # og:description on Facebook preserves the exact 1:1 original author line breaks & emojis!
+            meta_desc = detail_soup.find("meta", {"property": "og:description"})
+            if meta_desc and meta_desc.get("content") and len(meta_desc["content"].strip()) > len(post_text):
+                post_text = meta_desc["content"].strip()
+            else:
+                dom_candidate = extract_1to1_caption(detail_soup)
+                if len(dom_candidate) > len(post_text):
+                    post_text = dom_candidate
+            detail_page.close()
+        except Exception as e:
+            print(f"Detail page text expansion note: {e}")
+
     text_fingerprint = hashlib.sha256(post_text[:80].encode("utf-8")).hexdigest()[:12] if post_text else ""
     if not post_id:
         post_id = text_fingerprint or hashlib.sha256((image_urls[0] if image_urls else str(time.time())).encode("utf-8")).hexdigest()[:16]
@@ -233,7 +297,6 @@ def parse_single_article(page, article, resolved_page_url):
 
 
 def resolve_start_from_url(context, share_url):
-    """Opens a /share/p/... link to get its canonical post ID and text fingerprint."""
     print(f"Resolving target start post: {share_url}")
     p = context.new_page()
     target_id = normalize_fb_url(share_url)
@@ -244,15 +307,13 @@ def resolve_start_from_url(context, share_url):
         dismiss_login_popups(p)
         expand_all_see_more(p)
         final_url = p.url
-        print(f"Target start post resolved to URL: {final_url}")
         target_id = normalize_fb_url(final_url)
         soup = BeautifulSoup(p.content(), "html.parser")
-        meta_desc = soup.find("meta", {"property": "og:description"}) or soup.find("meta", {"name": "description"})
+        meta_desc = soup.find("meta", {"property": "og:description"})
         if meta_desc and meta_desc.get("content"):
-            target_text_snippet = meta_desc["content"].strip()[:40]
+            target_text_snippet = meta_desc["content"].strip()[:30]
         else:
-            extracted = extract_clean_text_from_soup(soup)
-            target_text_snippet = extracted[:40]
+            target_text_snippet = extract_1to1_caption(soup)[:30]
     except Exception as e:
         print(f"Warning resolving START_FROM URL: {e}")
     finally:
@@ -287,7 +348,6 @@ def scrape_recent_fb_posts(page_url, start_from_url=None):
         resolved_page_url = page.url.split("?")[0] if "profile.php" not in page.url else page.url
         dismiss_login_popups(page)
 
-        # Scroll down several times to load top posts on the timeline
         for _ in range(5):
             page.evaluate("window.scrollBy(0, 900)")
             time.sleep(1.5)
@@ -309,7 +369,6 @@ def scrape_recent_fb_posts(page_url, start_from_url=None):
                 raw_text = article.inner_text(timeout=2000)
                 first_lines = "\n".join(raw_text.splitlines()[:3])
                 if any(pin_word in first_lines for pin_word in ["Pinned post", "置頂貼文", "已置頂"]):
-                    print("Skipping pinned post...")
                     continue
 
                 post_data = parse_single_article(page, article, resolved_page_url)
@@ -330,7 +389,6 @@ def scrape_recent_fb_posts(page_url, start_from_url=None):
 
 
 def send_to_discord(post):
-    # --- PART 1: Send Full Text (split into chunks if > 2000 chars) + Links (SUPPRESS_EMBEDS) ---
     lines = []
     if post["text"]:
         lines.append(post["text"])
@@ -343,7 +401,6 @@ def send_to_discord(post):
     full_text = "\n\n".join(lines).strip()
 
     if full_text:
-        # Discord limit is 2000 chars per message; send in clean chunks if caption is very long
         for start_idx in range(0, len(full_text), 1950):
             chunk = full_text[start_idx:start_idx + 1950]
             payload = {
@@ -355,7 +412,6 @@ def send_to_discord(post):
             time.sleep(0.5)
         print(f"Sent text message for post {post['id']} to Discord.")
 
-    # --- PART 2: Dynamically Send 0, 1, or Multiple Images in 1 Message ---
     images = post.get("images", [])
     if not images:
         return
@@ -399,31 +455,27 @@ if __name__ == "__main__":
     posts_to_send = []
 
     if start_from_url:
-        # Find the target post in the timeline (by ID or text snippet) and include it + all newer posts above it
         matched_index = None
         for idx, p in enumerate(posts):
             if (target_start_id and target_start_id in (p["id"], p["url"])) or (
-                target_start_snippet and target_start_snippet[:20] in p["text"]
+                target_start_snippet and target_start_snippet[:15] in p["text"]
             ):
                 matched_index = idx
                 break
 
         if matched_index is not None:
             print(f"Matched target start post at position #{matched_index + 1} on timeline!")
-            posts_to_send = list(reversed(posts[:matched_index + 1]))  # Oldest to newest
+            posts_to_send = list(reversed(posts[:matched_index + 1]))
         else:
-            print("Target start post wasn't matched directly; sending the top posts found in chronological order.")
             posts_to_send = list(reversed(posts[:2]))
     elif not seen_ids:
-        # First-ever run with 'none': only send the 1 newest post
         posts_to_send = [posts[0]] if posts else []
     else:
-        # Normal scheduled run: collect all new posts until we hit a previously seen post ID or text hash
         for p in posts:
             if p["id"] in seen_ids or (p["text_hash"] and p["text_hash"] in seen_ids):
                 break
             posts_to_send.append(p)
-        posts_to_send.reverse()  # Send in chronological order (oldest new post -> newest new post)
+        posts_to_send.reverse()
 
     if posts_to_send:
         print(f"Dispatching {len(posts_to_send)} post(s) to Discord in chronological order...")
@@ -431,7 +483,6 @@ if __name__ == "__main__":
             send_to_discord(p)
             time.sleep(2)
 
-        # Record all current timeline post IDs & text hashes as seen so none re-trigger
         for p in reversed(posts):
             if p["id"] not in seen_ids:
                 seen_ids.append(p["id"])
