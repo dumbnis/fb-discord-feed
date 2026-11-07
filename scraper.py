@@ -137,24 +137,75 @@ def get_image_file_id(url):
     return url.split("?")[0]
 
 
+def extract_photo_fbid(href):
+    parsed = urlparse(href)
+    qs = parse_qs(parsed.query)
+    if "fbid" in qs and qs["fbid"][0].isdigit():
+        return qs["fbid"][0]
+    m = re.search(r"/photos/(?:[^/]+/)?(\d{10,})", parsed.path)
+    if m:
+        return m.group(1)
+    return None
+
+
+def fetch_hd_image_via_crawler(photo_url_or_fbid):
+    urls_to_try = []
+    if str(photo_url_or_fbid).isdigit():
+        urls_to_try.append(f"https://www.facebook.com/photo/?fbid={photo_url_or_fbid}")
+        urls_to_try.append(f"https://www.facebook.com/photo.php?fbid={photo_url_or_fbid}")
+    else:
+        fbid = extract_photo_fbid(photo_url_or_fbid)
+        if fbid:
+            urls_to_try.append(f"https://www.facebook.com/photo/?fbid={fbid}")
+        urls_to_try.append(photo_url_or_fbid)
+
+    for target in urls_to_try:
+        try:
+            r = requests.get(target, headers=CRAWLER_HEADERS, timeout=15)
+            if r.status_code != 200:
+                continue
+            soup = BeautifulSoup(r.text, "html.parser")
+            best_img = None
+            for meta in soup.find_all("meta", {"property": "og:image"}):
+                content = html.unescape(meta.get("content", "")).strip()
+                if is_valid_post_image(content):
+                    if not best_img or (
+                        not re.search(r"/[ps]\d+x\d+/", content) and re.search(r"/[ps]\d+x\d+/", best_img)
+                    ):
+                        best_img = content
+            if best_img:
+                return upscale_fb_image_url(best_img)
+        except Exception:
+            continue
+    return None
+
+
 def extract_hd_images_from_container(container):
+    photo_targets = []
+    for a in container.find_all("a", href=True):
+        href = html.unescape(a["href"])
+        if any(p in href for p in ["/photo.php", "/photo/", "/photos/"]):
+            full_href = f"https://www.facebook.com{href}" if href.startswith("/") else href
+            fbid = extract_photo_fbid(full_href)
+            target = fbid if fbid else full_href.split("?")[0]
+            if target not in photo_targets:
+                photo_targets.append(target)
+
     hd_images = []
     seen_fids = set()
 
-    for img in container.find_all("img"):
-        raw_src = img.get("src", "") or img.get("data-src", "")
-        upscaled = upscale_fb_image_url(raw_src)
-        if is_valid_post_image(upscaled):
-            fid = get_image_file_id(upscaled)
+    for target in photo_targets[:10]:
+        hd_url = fetch_hd_image_via_crawler(target)
+        if hd_url:
+            fid = get_image_file_id(hd_url)
             if fid not in seen_fids:
                 seen_fids.add(fid)
-                hd_images.append(upscaled)
+                hd_images.append(hd_url)
 
-    for el in container.find_all(style=True):
-        style = el["style"]
-        m = re.search(r'url\("?(https://[^"\']+scontent[^"\']+)"?\)', style)
-        if m:
-            upscaled = upscale_fb_image_url(m.group(1))
+    if not hd_images:
+        for img in container.find_all("img"):
+            raw_src = img.get("src", "") or img.get("data-src", "")
+            upscaled = upscale_fb_image_url(raw_src)
             if is_valid_post_image(upscaled):
                 fid = get_image_file_id(upscaled)
                 if fid not in seen_fids:
@@ -162,53 +213,6 @@ def extract_hd_images_from_container(container):
                     hd_images.append(upscaled)
 
     return hd_images
-
-
-def extract_hd_images_via_tab(context, image_urls):
-    """Opens each image link in a new browser tab to let Facebook's viewer resolve master resolution."""
-    hd_bytes_list = []
-    seen_fids = set()
-
-    for idx, img_url in enumerate(image_urls[:10]):
-        page = context.new_page()
-        try:
-            page.goto(img_url, wait_until="domcontentloaded", timeout=20000)
-            time.sleep(1.5)
-
-            best_src = page.evaluate("""() => {
-                const imgs = Array.from(document.querySelectorAll('img'));
-                let largest = '';
-                let maxArea = 0;
-                for (const img of imgs) {
-                    const src = img.src || '';
-                    if (src.includes('scontent')) {
-                        const area = (img.naturalWidth || img.width || 0) * (img.naturalHeight || img.height || 0);
-                        if (area >= maxArea) {
-                            maxArea = area;
-                            largest = src;
-                        }
-                    }
-                }
-                return largest || (imgs.length > 0 ? imgs[0].src : '');
-            }""")
-
-            target_url = best_src if best_src and "scontent" in best_src else img_url
-            target_url = upscale_fb_image_url(target_url)
-
-            img_resp = requests.get(target_url, headers=BROWSER_HEADERS, timeout=25)
-            if img_resp.status_code == 200 and len(img_resp.content) > 1500:
-                fid = get_image_file_id(target_url)
-                if fid not in seen_fids:
-                    seen_fids.add(fid)
-                    content_type = img_resp.headers.get("Content-Type", "image/jpeg")
-                    ext = "png" if "png" in content_type else "jpg"
-                    hd_bytes_list.append((f"image_{idx + 1}.{ext}", img_resp.content, content_type))
-        except Exception as e:
-            print(f"Warning: Failed opening image tab #{idx + 1}: {e}")
-        finally:
-            page.close()
-
-    return hd_bytes_list
 
 
 def prepare_dom_for_1to1_text(soup_element):
@@ -345,15 +349,11 @@ def scrape_via_embed_plugin(context, target_url):
         caption = extract_1to1_caption(soup)
 
         if not caption:
-            try:
-                r = requests.get(clean_url, headers=CRAWLER_HEADERS, timeout=15)
-                if r.status_code == 200:
-                    csoup = BeautifulSoup(r.text, "html.parser")
-                    meta_desc = csoup.find("meta", {"property": "og:description"})
-                    if meta_desc and meta_desc.get("content"):
-                        caption = html.unescape(meta_desc["content"]).strip()
-            except Exception:
-                pass
+            crawler_desc, crawler_imgs = fetch_full_post_via_crawler(clean_url)
+            if crawler_desc:
+                caption = crawler_desc
+            if not image_urls and crawler_imgs:
+                image_urls = crawler_imgs
 
         if caption or image_urls or video_url:
             norm_t = clean_alphanumeric(caption)
@@ -496,10 +496,8 @@ def scrape_recent_fb_posts(page_url, start_from_url=None):
             start_post_obj = scrape_via_embed_plugin(context, start_from_url)
 
         collected_posts = scrape_page_timeline_plugin(context, page_url)
-        
-        # Keep context alive for tab image extraction during dispatch
-        browser_ctx = context
-        
+        browser.close()
+
     return collected_posts, start_post_obj
 
 
@@ -552,7 +550,7 @@ def split_text_safely(text, max_len=1900):
     return chunks
 
 
-def send_to_discord(context, post, is_first=True):
+def send_to_discord(post, is_first=True):
     if not is_first:
         post_to_discord_with_retry(TARGET_WEBHOOK, json_payload={"content": "---", "flags": 4}, timeout=15)
         time.sleep(0.5)
@@ -582,8 +580,17 @@ def send_to_discord(context, post, is_first=True):
     if not images:
         return
 
-    # Use the new tab-opening method to resolve master resolution in browser tabs
-    downloaded_files = extract_hd_images_via_tab(context, images)
+    downloaded_files = []
+    for idx, img_url in enumerate(images):
+        try:
+            img_resp = requests.get(img_url, headers=BROWSER_HEADERS, timeout=25)
+            if img_resp.status_code == 200 and len(img_resp.content) > 1500:
+                content_type = img_resp.headers.get("Content-Type", "image/jpeg")
+                ext = "png" if "png" in content_type else "jpg"
+                downloaded_files.append((f"image_{idx + 1}.{ext}", img_resp.content, content_type))
+                print(f"  Downloaded HD image #{idx + 1} ({len(img_resp.content) // 1024} KB)")
+        except Exception as e:
+            print(f"Warning: Failed to download image #{idx + 1}: {e}")
 
     if not downloaded_files:
         return
@@ -611,7 +618,7 @@ def send_to_discord(context, post, is_first=True):
             for i, (filename, raw_bytes, mime) in enumerate(batch)
         }
         post_to_discord_with_retry(TARGET_WEBHOOK, files_payload=files_payload, timeout=60)
-        print(f"Uploaded {len(batch)} HD tab-resolved image(s) in a single Discord message.")
+        print(f"Uploaded {len(batch)} HD image(s) in a single Discord message.")
         time.sleep(0.8)
 
 
@@ -624,68 +631,53 @@ if __name__ == "__main__":
     else:
         seen_ids = state_lines
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        context = browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            viewport={"width": 1440, "height": 1080},
-            device_scale_factor=2,
-            locale="zh-TW"
-        )
+    posts, start_post_obj = scrape_recent_fb_posts(FB_PAGE_URL, start_from_url)
+    print(f"Collected {len(posts)} unique non-pinned posts from timeline.")
 
-        start_post_obj = None
-        if start_from_url:
-            start_post_obj = scrape_via_embed_plugin(context, start_from_url)
+    posts_to_send = []
 
-        posts = scrape_page_timeline_plugin(context, FB_PAGE_URL)
-        print(f"Collected {len(posts)} unique non-pinned posts from timeline.")
-
-        posts_to_send = []
-
-        if start_from_url:
-            matched_index = None
-            if start_post_obj:
-                for idx, p_item in enumerate(posts):
-                    if is_same_post(p_item, start_post_obj):
-                        matched_index = idx
-                        break
-
-            if matched_index is not None:
-                print(f"Matched START_FROM post on timeline at position #{matched_index + 1}! Sending all {matched_index + 1} posts in chronological order.")
-                posts_to_send = list(reversed(posts[:matched_index + 1]))
-                if start_post_obj and len(start_post_obj["images"]) >= len(posts_to_send[0]["images"]):
-                    posts_to_send[0] = start_post_obj
-            elif start_post_obj and (start_post_obj["text"] or start_post_obj["images"]):
-                print("Combining directly-scraped START_FROM post with timeline posts...")
-                remaining = [p_item for p_item in reversed(posts) if not is_same_post(p_item, start_post_obj)]
-                posts_to_send = [start_post_obj] + remaining
-            else:
-                posts_to_send = list(reversed(posts))
-        elif not seen_ids:
-            posts_to_send = [posts[0]] if posts else []
-        else:
-            for p_item in posts:
-                if p_item["id"] in seen_ids or (p_item["text_hash"] and p_item["text_hash"] in seen_ids):
+    if start_from_url:
+        matched_index = None
+        if start_post_obj:
+            for idx, p_item in enumerate(posts):
+                if is_same_post(p_item, start_post_obj):
+                    matched_index = idx
                     break
-                posts_to_send.append(p_item)
-            posts_to_send.reverse()
 
-        if posts_to_send:
-            print(f"Dispatching {len(posts_to_send)} post(s) to Discord in chronological order...")
-            for idx, p_item in enumerate(posts_to_send):
-                send_to_discord(context, p_item, is_first=(idx == 0))
-                time.sleep(2)
-
-            if start_post_obj:
-                seen_ids.append(start_post_obj["id"])
-                if start_post_obj["text_hash"]:
-                    seen_ids.append(start_post_obj["text_hash"])
-            for p_item in reversed(posts):
-                seen_ids.append(p_item["id"])
-                if p_item["text_hash"]:
-                    seen_ids.append(p_item["text_hash"])
-            save_state(seen_ids)
+        if matched_index is not None:
+            print(f"Matched START_FROM post on timeline at position #{matched_index + 1}! Sending all {matched_index + 1} posts in chronological order.")
+            posts_to_send = list(reversed(posts[:matched_index + 1]))
+            if start_post_obj and len(start_post_obj["images"]) >= len(posts_to_send[0]["images"]):
+                posts_to_send[0] = start_post_obj
+        elif start_post_obj and (start_post_obj["text"] or start_post_obj["images"]):
+            print("Combining directly-scraped START_FROM post with timeline posts...")
+            remaining = [p_item for p_item in reversed(posts) if not is_same_post(p_item, start_post_obj)]
+            posts_to_send = [start_post_obj] + remaining
         else:
-            print("No new posts since last check.")
+            posts_to_send = list(reversed(posts))
+    elif not seen_ids:
+        posts_to_send = [posts[0]] if posts else []
+    else:
+        for p_item in posts:
+            if p_item["id"] in seen_ids or (p_item["text_hash"] and p_item["text_hash"] in seen_ids):
+                break
+            posts_to_send.append(p_item)
+        posts_to_send.reverse()
 
-        browser.close()
+    if posts_to_send:
+        print(f"Dispatching {len(posts_to_send)} post(s) to Discord in chronological order...")
+        for idx, p_item in enumerate(posts_to_send):
+            send_to_discord(p_item, is_first=(idx == 0))
+            time.sleep(2)
+
+        if start_post_obj:
+            seen_ids.append(start_post_obj["id"])
+            if start_post_obj["text_hash"]:
+                seen_ids.append(start_post_obj["text_hash"])
+        for p_item in reversed(posts):
+            seen_ids.append(p_item["id"])
+            if p_item["text_hash"]:
+                seen_ids.append(p_item["text_hash"])
+        save_state(seen_ids)
+    else:
+        print("No new posts since last check.")
