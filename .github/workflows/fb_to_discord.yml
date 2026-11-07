@@ -47,7 +47,6 @@ jobs:
           FB_PAGE_URL: ${{ secrets.FB_PAGE_URL }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           DISCORD_THREAD_ID: ${{ secrets.DISCORD_THREAD_ID }}
-          FB_COOKIES_JSON: ${{ secrets.FB_COOKIES_JSON }}
         run: python scraper.py
 
       - name: Commit updated post ID
