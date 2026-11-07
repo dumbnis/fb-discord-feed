@@ -66,15 +66,11 @@ def clean_alphanumeric(text):
     return re.sub(r"[\W_]+", "", text, flags=re.UNICODE)
 
 
-def is_valid_post_image(src, width=None, height=None):
+def is_valid_post_image(src):
     if not src or "scontent" not in src:
         return False
     blocked = ["emoji.php", "p50x50", "s50x50", "p36x36", "p40x40", "p60x60", "p100x100", "rsrc.php"]
     if any(b in src for b in blocked):
-        return False
-    if width and str(width).isdigit() and int(width) < 120:
-        return False
-    if height and str(height).isdigit() and int(height) < 120:
         return False
     return True
 
@@ -112,7 +108,7 @@ def expand_all_see_more(page, container=None):
                 }
             }
         }""")
-        time.sleep(0.8)
+        time.sleep(1.0)
     except Exception:
         pass
 
@@ -206,17 +202,11 @@ def parse_article_element(page, article, resolved_page_url):
     if not video_url:
         for img in soup.find_all("img", src=True):
             src = img["src"]
-            if is_valid_post_image(src, img.get("width"), img.get("height")):
+            if is_valid_post_image(src):
                 if src not in image_urls:
                     image_urls.append(src)
 
     post_text = extract_1to1_caption(soup)
-    if not post_text or "探索你喜愛的事物" in post_text:
-        meta = soup.find("meta", {"property": "og:description"})
-        if meta and meta.get("content"):
-            val = meta["content"].strip()
-            if "探索你喜愛的事物" not in val:
-                post_text = val
 
     norm_text = clean_alphanumeric(post_text)
     text_hash = hashlib.sha256(norm_text[:80].encode("utf-8")).hexdigest()[:12] if norm_text else ""
@@ -241,26 +231,19 @@ def fetch_direct_post(context, url):
         p.goto(url, wait_until="domcontentloaded", timeout=30000)
         time.sleep(3)
         unlock_and_dismiss_popups(p)
-        
+        expand_all_see_more(p)
+        p.evaluate("window.scrollBy(0, 600)")
+        time.sleep(2)
+
         soup = BeautifulSoup(p.content(), "html.parser")
+        txt = extract_1to1_caption(soup)
         
-        # Bypass login walls by checking og:description meta tag first
-        txt = ""
-        meta_desc = soup.find("meta", {"property": "og:description"})
-        if meta_desc and meta_desc.get("content"):
-            val = meta_desc["content"].strip()
-            if "探索你喜愛的事物" not in val and "登入 Facebook" not in val:
-                txt = val
+        imgs = []
+        for img in soup.find_all("img", src=True):
+            src = img["src"]
+            if is_valid_post_image(src) and src not in imgs:
+                imgs.append(src)
 
-        if not txt:
-            articles = p.locator('div[role="article"]').all()
-            if articles:
-                res = parse_article_element(p, articles[0], url)
-                if res["text"] and "探索你喜愛的事物" not in res["text"]:
-                    return res
-            txt = extract_1to1_caption(soup)
-
-        imgs = [img["src"] for img in soup.find_all("img", src=True) if is_valid_post_image(img["src"])]
         norm_t = clean_alphanumeric(txt)
 
         return {
@@ -331,7 +314,7 @@ if __name__ == "__main__":
         unlock_and_dismiss_popups(page)
 
         posts = []
-        for _ in range(3):
+        for _ in range(4):
             unlock_and_dismiss_popups(page)
             expand_all_see_more(page)
             for article in page.locator('div[role="article"]').all():
@@ -341,14 +324,23 @@ if __name__ == "__main__":
                         posts.append(data)
                 except Exception:
                     pass
-            page.evaluate("window.scrollBy(0, 1000)")
-            time.sleep(1.5)
+            page.evaluate("window.scrollBy(0, 1200)")
+            time.sleep(2.0)
 
         browser.close()
 
     posts_to_send = []
     if start_post:
-        posts_to_send = [start_post] + [x for x in reversed(posts) if x["id"] != start_post["id"]]
+        matched_index = None
+        for idx, p in enumerate(posts):
+            if p["id"] == start_post["id"] or (start_post["text_hash"] and p["text_hash"] == start_post["text_hash"]):
+                matched_index = idx
+                break
+        if matched_index is not None:
+            posts_to_send = list(reversed(posts[:matched_index + 1]))
+        else:
+            remaining = [x for x in reversed(posts) if x["id"] != start_post["id"]]
+            posts_to_send = [start_post] + remaining
     elif not seen_ids:
         posts_to_send = list(reversed(posts)) if posts else []
     else:
