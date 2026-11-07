@@ -109,12 +109,13 @@ def is_login_wall_text(text):
 
 
 def upscale_fb_image_url(url):
+    """Transforms a Facebook CDN thumbnail URL into its original full-resolution master source."""
     if not url or "scontent" not in url:
         return ""
     clean = html.unescape(url).split("?")[0]
+    # Remove downscale folder segments like /p526x296/, /s600x600/, /dst-jpg_p720x720/
     clean = re.sub(r'/[ps]\d+x\d+/', '/', clean)
     clean = re.sub(r'/frt/\d+x\d+/', '/', clean)
-    clean = re.sub(r'_[a-z]\.(jpg|png|webp)', r'_o.\1', clean)
     return clean
 
 
@@ -137,75 +138,26 @@ def get_image_file_id(url):
     return url.split("?")[0]
 
 
-def extract_photo_fbid(href):
-    parsed = urlparse(href)
-    qs = parse_qs(parsed.query)
-    if "fbid" in qs and qs["fbid"][0].isdigit():
-        return qs["fbid"][0]
-    m = re.search(r"/photos/(?:[^/]+/)?(\d{10,})", parsed.path)
-    if m:
-        return m.group(1)
-    return None
-
-
-def fetch_hd_image_via_crawler(photo_url_or_fbid):
-    urls_to_try = []
-    if str(photo_url_or_fbid).isdigit():
-        urls_to_try.append(f"https://www.facebook.com/photo/?fbid={photo_url_or_fbid}")
-        urls_to_try.append(f"https://www.facebook.com/photo.php?fbid={photo_url_or_fbid}")
-    else:
-        fbid = extract_photo_fbid(photo_url_or_fbid)
-        if fbid:
-            urls_to_try.append(f"https://www.facebook.com/photo/?fbid={fbid}")
-        urls_to_try.append(photo_url_or_fbid)
-
-    for target in urls_to_try:
-        try:
-            r = requests.get(target, headers=CRAWLER_HEADERS, timeout=15)
-            if r.status_code != 200:
-                continue
-            soup = BeautifulSoup(r.text, "html.parser")
-            best_img = None
-            for meta in soup.find_all("meta", {"property": "og:image"}):
-                content = html.unescape(meta.get("content", "")).strip()
-                if is_valid_post_image(content):
-                    if not best_img or (
-                        not re.search(r"/[ps]\d+x\d+/", content) and re.search(r"/[ps]\d+x\d+/", best_img)
-                    ):
-                        best_img = content
-            if best_img:
-                return upscale_fb_image_url(best_img)
-        except Exception:
-            continue
-    return None
-
-
 def extract_hd_images_from_container(container):
-    photo_targets = []
-    for a in container.find_all("a", href=True):
-        href = html.unescape(a["href"])
-        if any(p in href for p in ["/photo.php", "/photo/", "/photos/"]):
-            full_href = f"https://www.facebook.com{href}" if href.startswith("/") else href
-            fbid = extract_photo_fbid(full_href)
-            target = fbid if fbid else full_href.split("?")[0]
-            if target not in photo_targets:
-                photo_targets.append(target)
-
     hd_images = []
     seen_fids = set()
 
-    for target in photo_targets[:10]:
-        hd_url = fetch_hd_image_via_crawler(target)
-        if hd_url:
-            fid = get_image_file_id(hd_url)
+    # Find all img tags and background-image styles in the container
+    for img in container.find_all("img"):
+        raw_src = img.get("src", "") or img.get("data-src", "")
+        upscaled = upscale_fb_image_url(raw_src)
+        if is_valid_post_image(upscaled):
+            fid = get_image_file_id(upscaled)
             if fid not in seen_fids:
                 seen_fids.add(fid)
-                hd_images.append(hd_url)
+                hd_images.append(upscaled)
 
-    if not hd_images:
-        for img in container.find_all("img"):
-            raw_src = img.get("src", "") or img.get("data-src", "")
-            upscaled = upscale_fb_image_url(raw_src)
+    # Also check inline styles for background images (common in FB photo grids)
+    for el in container.find_all(style=True):
+        style = el["style"]
+        m = re.search(r'url\("?(https://[^"\']+scontent[^"\']+)"?\)', style)
+        if m:
+            upscaled = upscale_fb_image_url(m.group(1))
             if is_valid_post_image(upscaled):
                 fid = get_image_file_id(upscaled)
                 if fid not in seen_fids:
@@ -349,11 +301,15 @@ def scrape_via_embed_plugin(context, target_url):
         caption = extract_1to1_caption(soup)
 
         if not caption:
-            crawler_desc, crawler_imgs = fetch_full_post_via_crawler(clean_url)
-            if crawler_desc:
-                caption = crawler_desc
-            if not image_urls and crawler_imgs:
-                image_urls = crawler_imgs
+            try:
+                r = requests.get(clean_url, headers=CRAWLER_HEADERS, timeout=15)
+                if r.status_code == 200:
+                    csoup = BeautifulSoup(r.text, "html.parser")
+                    meta_desc = csoup.find("meta", {"property": "og:description"})
+                    if meta_desc and meta_desc.get("content"):
+                        caption = html.unescape(meta_desc["content"]).strip()
+            except Exception:
+                pass
 
         if caption or image_urls or video_url:
             norm_t = clean_alphanumeric(caption)
@@ -639,8 +595,8 @@ if __name__ == "__main__":
     if start_from_url:
         matched_index = None
         if start_post_obj:
-            for idx, p_item in enumerate(posts):
-                if is_same_post(p_item, start_post_obj):
+            for idx, p in enumerate(posts):
+                if is_same_post(p, start_post_obj):
                     matched_index = idx
                     break
 
@@ -651,33 +607,33 @@ if __name__ == "__main__":
                 posts_to_send[0] = start_post_obj
         elif start_post_obj and (start_post_obj["text"] or start_post_obj["images"]):
             print("Combining directly-scraped START_FROM post with timeline posts...")
-            remaining = [p_item for p_item in reversed(posts) if not is_same_post(p_item, start_post_obj)]
+            remaining = [p for p in reversed(posts) if not is_same_post(p, start_post_obj)]
             posts_to_send = [start_post_obj] + remaining
         else:
             posts_to_send = list(reversed(posts))
     elif not seen_ids:
         posts_to_send = [posts[0]] if posts else []
     else:
-        for p_item in posts:
-            if p_item["id"] in seen_ids or (p_item["text_hash"] and p_item["text_hash"] in seen_ids):
+        for p in posts:
+            if p["id"] in seen_ids or (p["text_hash"] and p["text_hash"] in seen_ids):
                 break
-            posts_to_send.append(p_item)
+            posts_to_send.append(p)
         posts_to_send.reverse()
 
     if posts_to_send:
         print(f"Dispatching {len(posts_to_send)} post(s) to Discord in chronological order...")
-        for idx, p_item in enumerate(posts_to_send):
-            send_to_discord(p_item, is_first=(idx == 0))
+        for idx, p in enumerate(posts_to_send):
+            send_to_discord(p, is_first=(idx == 0))
             time.sleep(2)
 
         if start_post_obj:
             seen_ids.append(start_post_obj["id"])
             if start_post_obj["text_hash"]:
                 seen_ids.append(start_post_obj["text_hash"])
-        for p_item in reversed(posts):
-            seen_ids.append(p_item["id"])
-            if p_item["text_hash"]:
-                seen_ids.append(p_item["text_hash"])
+        for p in reversed(posts):
+            seen_ids.append(p["id"])
+            if p["text_hash"]:
+                seen_ids.append(p["text_hash"])
         save_state(seen_ids)
     else:
         print("No new posts since last check.")
