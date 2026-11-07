@@ -16,6 +16,8 @@ DISCORD_THREAD_ID = os.environ.get("DISCORD_THREAD_ID", "").strip()
 FB_COOKIES_JSON = os.environ.get("FB_COOKIES_JSON", "").strip()
 
 STATE_FILE = "last_post_id.txt"
+LOOKBACK_HOURS = 5
+LOOKBACK_SECONDS = LOOKBACK_HOURS * 3600
 MAX_POSTS_TO_CHECK = 10
 TARGET_WEBHOOK = f"{DISCORD_WEBHOOK_URL}?thread_id={DISCORD_THREAD_ID}" if DISCORD_THREAD_ID else DISCORD_WEBHOOK_URL
 
@@ -62,15 +64,14 @@ def normalize_fb_url(url):
     if not url:
         return ""
     url = unquote(html.unescape(url)).strip()
-    patterns = [
+    for pat in [
         r"(pfbid[A-Za-z0-9]+)",
         r"/reel/(\d+)",
         r"/videos/(\d+)",
         r"story_fbid=([A-Za-z0-9]+)",
         r"/posts/([A-Za-z0-9]+)",
         r"fbid=(\d+)"
-    ]
-    for pat in patterns:
+    ]:
         m = re.search(pat, url)
         if m:
             return m.group(1)
@@ -108,9 +109,7 @@ def is_login_wall_text(text):
     if not text:
         return True
     low = text.lower().strip()
-    if low == "facebook" or low.startswith("facebook\n"):
-        return True
-    return any(sig in low for sig in LOGIN_WALL_SIGNATURES)
+    return low == "facebook" or low.startswith("facebook\n") or any(sig in low for sig in LOGIN_WALL_SIGNATURES)
 
 
 def load_cookies_into_context(context, raw_cookies):
@@ -138,9 +137,47 @@ def load_cookies_into_context(context, raw_cookies):
             cookies.append(cookie)
         if cookies:
             context.add_cookies(cookies)
-            print(f"Loaded {len(cookies)} Facebook cookies into browser context.")
+            print(f"Loaded {len(cookies)} Facebook cookies into browser session.")
     except Exception as e:
         print(f"Cookie load note (continuing without cookies): {e}")
+
+
+def extract_post_timestamp(container, now_ts=None):
+    """Extracts Unix epoch timestamp (seconds) from data-utime, JSON creation_time, or relative time strings."""
+    now_ts = now_ts or int(time.time())
+
+    # 1. Exact Unix timestamp on <abbr data-utime="...">
+    abbr = container.find("abbr", attrs={"data-utime": True})
+    if abbr and str(abbr["data-utime"]).isdigit():
+        return int(abbr["data-utime"])
+
+    # 2. Embedded JSON timestamp inside container HTML
+    raw_html = str(container)
+    m_json = re.search(r'"(?:creation_time|publish_time)"\s*:\s*(\d{10})', raw_html)
+    if m_json:
+        return int(m_json.group(1))
+
+    # 3. Relative time strings (zh-TW & English)
+    header_text = " ".join(container.stripped_strings)[:160]
+    if re.search(r"(?:剛剛|剛才|just now)", header_text, re.IGNORECASE):
+        return now_ts - 30
+
+    m_min = re.search(r"(\d+)\s*(?:分鐘|分|mins?|m)\b", header_text, re.IGNORECASE)
+    if m_min:
+        return now_ts - int(m_min.group(1)) * 60
+
+    m_hr = re.search(r"(\d+)\s*(?:小時|hr?s?|h)\b", header_text, re.IGNORECASE)
+    if m_hr:
+        return now_ts - int(m_hr.group(1)) * 3600
+
+    if re.search(r"(?:昨天|yesterday)", header_text, re.IGNORECASE):
+        return now_ts - 86400
+
+    m_day = re.search(r"(\d+)\s*(?:天|日|days?|d)\b", header_text, re.IGNORECASE)
+    if m_day:
+        return now_ts - int(m_day.group(1)) * 86400
+
+    return 0
 
 
 def is_valid_post_image(src):
@@ -157,31 +194,22 @@ def is_valid_post_image(src):
 
 def get_image_file_id(url):
     m = re.search(r"/(\d+(?:_\d+)+_[a-zA-Z])\.(?:jpg|jpeg|png|webp)", url)
-    if m:
-        return m.group(1)
-    return url.split("?")[0]
+    return m.group(1) if m else url.split("?")[0]
 
 
 def pick_best_img_src(img_tag):
-    """Picks the highest-resolution signed URL from srcset or src without breaking query signatures."""
+    """Picks highest-resolution signed URL from srcset or src while keeping query signatures intact."""
     srcset = img_tag.get("srcset", "").strip()
     if srcset:
-        best_url = ""
-        best_w = -1
+        best_url, best_w = "", -1
         for part in srcset.split(","):
             tokens = part.strip().split()
             if not tokens:
                 continue
             candidate = html.unescape(tokens[0]).strip()
-            w = 0
-            if len(tokens) > 1 and tokens[1].endswith("w"):
-                try:
-                    w = int(tokens[1][:-1])
-                except ValueError:
-                    w = 0
+            w = int(tokens[1][:-1]) if len(tokens) > 1 and tokens[1].endswith("w") and tokens[1][:-1].isdigit() else 0
             if is_valid_post_image(candidate) and w >= best_w:
-                best_w = w
-                best_url = candidate
+                best_w, best_url = w, candidate
         if best_url:
             return best_url
 
@@ -190,7 +218,7 @@ def pick_best_img_src(img_tag):
 
 
 def fetch_og_hd_images(url):
-    """Fetches official full-resolution signed og:image URLs via Facebook's crawler User-Agent."""
+    """Fetches official full-resolution signed og:image URLs via Facebook's crawler header."""
     hd_urls = []
     if not url:
         return hd_urls
@@ -218,24 +246,20 @@ def extract_hd_images_from_container(container, post_url=None):
         if fid not in image_map:
             ordered_fids.append(fid)
             image_map[fid] = url
-        elif prefer_override or re.search(r"[ps]\d+x\d+", image_map[fid]) and not re.search(r"[ps]\d+x\d+", url):
+        elif prefer_override or (re.search(r"[ps]\d+x\d+", image_map[fid]) and not re.search(r"[ps]\d+x\d+", url)):
             image_map[fid] = url
 
-    # 1. Extract from <img> tags (skipping tiny header avatars)
     for img in container.find_all("img"):
-        w = img.get("width")
-        h = img.get("height")
+        w, h = img.get("width"), img.get("height")
         if (w and str(w).isdigit() and int(w) < 100) or (h and str(h).isdigit() and int(h) < 100):
             continue
         add_candidate(pick_best_img_src(img))
 
-    # 2. Extract from inline background-image styles
     for el in container.find_all(style=True):
         m = re.search(r'url\("?(https://[^"\']+scontent[^"\')]+)"?\)', el["style"])
         if m:
             add_candidate(html.unescape(m.group(1)).strip())
 
-    # 3. Upgrade/discover full-res images via individual photo links & post og:image
     photo_links = []
     for a in container.find_all("a", href=True):
         href = html.unescape(a["href"])
@@ -369,18 +393,28 @@ def build_post_obj(post_url, caption, image_urls, video_url=None, timestamp=0):
     }
 
 
+def is_card_pinned(card):
+    top_text = card.get_text(" ", strip=True)[:100]
+    if any(pin in top_text for pin in ["Pinned Post", "Pinned post", "置頂貼文", "已置頂"]):
+        return True
+    for el in card.find_all(attrs={"aria-label": True}):
+        if any(pin in el["aria-label"] for pin in ["Pinned", "置頂"]):
+            return True
+    return False
+
+
 def scrape_via_embed_plugin(context, target_url):
     if not target_url:
         return None
     clean_url = target_url.split("?")[0].strip() if "story_fbid=" not in target_url else target_url.strip()
     embed_url = f"https://www.facebook.com/plugins/post.php?href={quote(clean_url, safe='')}&show_text=true&width=750"
-    print(f"Enriching post via Embed Plugin: {clean_url}")
     p = context.new_page()
     try:
         p.goto(embed_url, wait_until="domcontentloaded", timeout=30000)
         time.sleep(2.0)
 
         soup = BeautifulSoup(p.content(), "html.parser")
+        ts = extract_post_timestamp(soup)
         is_video = bool(
             "/reel/" in clean_url
             or "/videos/" in clean_url
@@ -410,32 +444,15 @@ def scrape_via_embed_plugin(context, target_url):
                 pass
 
         if caption or image_urls or video_url:
-            return build_post_obj(clean_url, caption, image_urls, video_url)
+            return build_post_obj(clean_url, caption, image_urls, video_url, ts)
     except Exception as e:
-        print(f"Embed plugin warning: {e}")
+        print(f"Embed plugin note: {e}")
     finally:
         p.close()
     return None
 
 
-def is_card_pinned(card):
-    top_text = card.get_text(" ", strip=True)[:100]
-    if any(pin in top_text for pin in ["Pinned Post", "Pinned post", "置頂貼文", "已置頂"]):
-        return True
-    for el in card.find_all(attrs={"aria-label": True}):
-        if any(pin in el["aria-label"] for pin in ["Pinned", "置頂"]):
-            return True
-    for el in card.find_all(attrs={"data-tooltip-content": True}):
-        if any(pin in el["data-tooltip-content"] for pin in ["Pinned", "置頂"]):
-            return True
-    if card.find("i", class_=re.compile(r"\b_42ef\b|\bsp_")):
-        header = card.find("div", class_=re.compile(r"\b_5pcp\b|\bclearfix\b"))
-        if header and header.find("i", class_=re.compile(r"\b_42ef\b")):
-            return True
-    return False
-
-
-def scrape_page_timeline_plugin(context, page_url):
+def scrape_page_timeline_plugin(context, page_url, now_ts):
     clean_page = page_url.split("?")[0].strip()
     plugin_url = (
         f"https://www.facebook.com/plugins/page.php?"
@@ -443,13 +460,13 @@ def scrape_page_timeline_plugin(context, page_url):
     )
     print(f"Checking Page Timeline Plugin for: {clean_page}")
     p = context.new_page()
-    raw_cards_data = []
+    posts = []
 
     try:
         p.goto(plugin_url, wait_until="domcontentloaded", timeout=35000)
         time.sleep(3.0)
 
-        for _ in range(4):
+        for _ in range(3):
             p.evaluate("""() => {
                 for (const el of document.querySelectorAll('div.uiScrollableAreaWrap, div._2p3a, body')) {
                     el.scrollTop += 1200;
@@ -466,11 +483,7 @@ def scrape_page_timeline_plugin(context, page_url):
             if is_card_pinned(card):
                 continue
 
-            utime = 0
-            abbr = card.find("abbr", attrs={"data-utime": True})
-            if abbr and str(abbr["data-utime"]).isdigit():
-                utime = int(abbr["data-utime"])
-
+            ts = extract_post_timestamp(card, now_ts)
             post_url = None
             time_link = card.find("a", class_="_5pcq", href=True)
             if time_link:
@@ -504,36 +517,20 @@ def scrape_page_timeline_plugin(context, page_url):
             if not caption and not image_urls and not video_url:
                 continue
 
-            raw_cards_data.append(build_post_obj(post_url or clean_page, caption, image_urls, video_url, utime))
-
+            post_obj = build_post_obj(post_url or clean_page, caption, image_urls, video_url, ts)
+            if not any(is_same_post(post_obj, ex) for ex in posts):
+                posts.append(post_obj)
+                if len(posts) >= MAX_POSTS_TO_CHECK:
+                    break
     except Exception as e:
         print(f"Page Timeline Plugin note: {e}")
     finally:
         p.close()
 
-    # Filter out unlabeled pinned posts at the top whose timestamp is older than the post below them
-    if len(raw_cards_data) >= 2 and raw_cards_data[0]["timestamp"] and raw_cards_data[1]["timestamp"]:
-        max_newer_ts = max(x["timestamp"] for x in raw_cards_data[1:4] if x["timestamp"])
-        raw_cards_data = [
-            item for idx, item in enumerate(raw_cards_data)
-            if not (idx < 2 and item["timestamp"] and item["timestamp"] < max_newer_ts)
-        ]
-
-    # Sort descending by timestamp if timestamps exist, and deduplicate
-    if any(x["timestamp"] for x in raw_cards_data):
-        raw_cards_data.sort(key=lambda x: x["timestamp"], reverse=True)
-
-    deduped = []
-    for item in raw_cards_data:
-        if not any(is_same_post(item, existing) for existing in deduped):
-            deduped.append(item)
-            if len(deduped) >= MAX_POSTS_TO_CHECK:
-                break
-    return deduped
+    return posts
 
 
-def scrape_direct_page_feed(context, page_url):
-    """Scrapes the live Facebook Page directly (DOM + embedded JSON) and resolves /share/ redirects."""
+def scrape_direct_page_feed(context, page_url, now_ts):
     print(f"Scraping live Facebook page directly: {page_url}")
     p = context.new_page()
     collected = []
@@ -546,9 +543,8 @@ def scrape_direct_page_feed(context, page_url):
         if "/login" in resolved_url:
             resolved_url = "https://www.facebook.com/WhereWindsMeetHMT"
 
-        for _ in range(4):
+        for _ in range(3):
             p.evaluate("""() => {
-                // Close or remove login modal blocking the feed
                 for (const btn of document.querySelectorAll('[aria-label="Close"], [aria-label="關閉"]')) {
                     btn.click();
                 }
@@ -568,13 +564,13 @@ def scrape_direct_page_feed(context, page_url):
         html_content = p.content()
         soup = BeautifulSoup(html_content, "html.parser")
 
-        # 1. Extract from rendered article cards
         articles = soup.find_all("div", {"role": "article"})
         print(f"Direct page DOM found {len(articles)} article element(s).")
         for art in articles:
             if is_card_pinned(art):
                 continue
 
+            ts = extract_post_timestamp(art, now_ts)
             post_url = None
             for a in art.find_all("a", href=True):
                 href = html.unescape(a["href"])
@@ -598,27 +594,11 @@ def scrape_direct_page_feed(context, page_url):
             if not post_url and not caption:
                 continue
 
-            post_obj = build_post_obj(post_url or resolved_url, caption, image_urls, video_url)
+            post_obj = build_post_obj(post_url or resolved_url, caption, image_urls, video_url, ts)
             if not any(is_same_post(post_obj, ex) for ex in collected):
                 collected.append(post_obj)
                 if len(collected) >= MAX_POSTS_TO_CHECK:
                     break
-
-        # 2. Discover post URLs inside embedded Relay JSON scripts if DOM articles were hidden
-        if len(collected) < 3:
-            raw_urls = re.findall(
-                r'https:(?:\\/|/){2}www\.facebook\.com(?:\\/|/)[^"\'\s<>]+?(?:\\/|/)(?:posts|videos|reel)(?:\\/|/)[A-Za-z0-9_]+',
-                html_content
-            )
-            seen_u = {c["url"] for c in collected}
-            for ru in raw_urls:
-                clean_u = ru.replace("\\/", "/").split("?")[0]
-                if clean_u not in seen_u and len(collected) < MAX_POSTS_TO_CHECK:
-                    seen_u.add(clean_u)
-                    enriched = scrape_via_embed_plugin(context, clean_u)
-                    if enriched and not any(is_same_post(enriched, ex) for ex in collected):
-                        collected.append(enriched)
-
     except Exception as e:
         print(f"Direct page scrape note: {e}")
     finally:
@@ -627,7 +607,8 @@ def scrape_direct_page_feed(context, page_url):
     return collected, resolved_url
 
 
-def scrape_recent_fb_posts(page_url, start_from_url=None):
+def scrape_recent_fb_posts(page_url):
+    now_ts = int(time.time())
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         context = browser.new_context(
@@ -638,45 +619,37 @@ def scrape_recent_fb_posts(page_url, start_from_url=None):
         )
         load_cookies_into_context(context, FB_COOKIES_JSON)
 
-        start_post_obj = scrape_via_embed_plugin(context, start_from_url) if start_from_url else None
+        direct_posts, canonical_url = scrape_direct_page_feed(context, page_url, now_ts)
+        plugin_posts = scrape_page_timeline_plugin(context, canonical_url, now_ts)
 
-        # Scrape direct page first (resolves /share/ URLs and works with Comet DOM)
-        direct_posts, canonical_url = scrape_direct_page_feed(context, page_url)
-
-        # Scrape Page Timeline Plugin using the resolved canonical URL
-        plugin_posts = scrape_page_timeline_plugin(context, canonical_url)
-
-        # Merge results (preferring whichever feed returned chronological timeline posts)
         combined = list(plugin_posts) if plugin_posts else []
         for dp in direct_posts:
             if not any(is_same_post(dp, existing) for existing in combined):
                 combined.append(dp)
+            else:
+                # Merge timestamp if one source had it and the other didn't
+                for existing in combined:
+                    if is_same_post(dp, existing) and not existing.get("timestamp") and dp.get("timestamp"):
+                        existing["timestamp"] = dp["timestamp"]
+
+        # Enrich candidate posts that are missing timestamps or full media
+        for post in combined:
+            if post.get("url") and (not post.get("timestamp") or (not post.get("images") and not post.get("video_url"))):
+                enriched = scrape_via_embed_plugin(context, post["url"])
+                if enriched:
+                    if not post.get("timestamp") and enriched.get("timestamp"):
+                        post["timestamp"] = enriched["timestamp"]
+                    if len(enriched.get("text", "")) > len(post.get("text", "")):
+                        post["text"] = enriched["text"]
+                        post["text_hash"] = enriched["text_hash"] or post["text_hash"]
+                    if len(enriched.get("images", [])) > len(post.get("images", [])):
+                        post["images"] = enriched["images"]
+                    if enriched.get("video_url") and not post.get("video_url"):
+                        post["video_url"] = enriched["video_url"]
 
         browser.close()
 
-    return combined[:MAX_POSTS_TO_CHECK], start_post_obj
-
-
-def enrich_post_for_discord(post):
-    """Ensures every post to be sent has full un-truncated text and highest-res signed images."""
-    if not post.get("url") or post.get("video_url"):
-        return post
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        context = browser.new_context(user_agent=BROWSER_HEADERS["User-Agent"], locale="zh-TW")
-        load_cookies_into_context(context, FB_COOKIES_JSON)
-        enriched = scrape_via_embed_plugin(context, post["url"])
-        browser.close()
-
-    if enriched:
-        if len(enriched.get("text", "")) >= len(post.get("text", "")):
-            post["text"] = enriched["text"]
-            post["text_hash"] = enriched["text_hash"] or post["text_hash"]
-        if len(enriched.get("images", [])) >= len(post.get("images", [])):
-            post["images"] = enriched["images"]
-        if enriched.get("video_url") and not post.get("video_url"):
-            post["video_url"] = enriched["video_url"]
-    return post
+    return combined, now_ts
 
 
 def post_to_discord_with_retry(url, json_payload=None, files_payload=None, timeout=30):
@@ -721,10 +694,8 @@ def split_text_safely(text, max_len=1900):
 
 
 def send_to_discord(post, is_first=True):
-    post = enrich_post_for_discord(post)
-
     if not is_first:
-        post_to_discord_with_retry(TARGET_WEBHOOK, json_payload={"content": "***", "flags": 4}, timeout=15)
+        post_to_discord_with_retry(TARGET_WEBHOOK, json_payload={"content": "---", "flags": 4}, timeout=15)
         time.sleep(0.5)
 
     lines = []
@@ -757,7 +728,7 @@ def send_to_discord(post, is_first=True):
                 downloaded_files.append((f"image_{idx + 1}.{ext}", img_resp.content, content_type))
                 print(f"  Downloaded HD image #{idx + 1} ({len(img_resp.content) // 1024} KB)")
             else:
-                print(f"  Skipped image #{idx + 1}: HTTP {img_resp.status_code} ({len(img_resp.content)} bytes)")
+                print(f"  Skipped image #{idx + 1}: HTTP {img_resp.status_code}")
         except Exception as e:
             print(f"Warning: Failed to download image #{idx + 1}: {e}")
 
@@ -789,56 +760,35 @@ def send_to_discord(post, is_first=True):
 
 
 if __name__ == "__main__":
-    state_lines = load_state()
-    start_from_url = None
-    if len(state_lines) == 1 and state_lines[0].startswith("START_FROM:"):
-        start_from_url = state_lines[0].replace("START_FROM:", "", 1).strip()
-        seen_ids = []
-    else:
-        seen_ids = state_lines
-
+    seen_ids = load_state()
     seen_set = set(seen_ids)
-    posts, start_post_obj = scrape_recent_fb_posts(FB_PAGE_URL, start_from_url)
-    print(f"Collected {len(posts)} unique non-pinned posts from timeline.")
+
+    posts, now_ts = scrape_recent_fb_posts(FB_PAGE_URL)
+    cutoff_ts = now_ts - LOOKBACK_SECONDS
+    print(f"Collected {len(posts)} post(s). Filtering for unseen posts within the last {LOOKBACK_HOURS} hours...")
 
     posts_to_send = []
+    for idx, p in enumerate(posts):
+        if is_seen_post(p, seen_set):
+            continue
+        ts = p.get("timestamp", 0)
+        # Include if timestamp is within last 5 hours, or if timestamp wasn't exposed on the very top post above a seen post
+        if ts >= cutoff_ts:
+            posts_to_send.append(p)
+        elif ts == 0 and idx == 0 and seen_set and any(is_seen_post(later, seen_set) for later in posts[1:4]):
+            posts_to_send.append(p)
 
-    if start_from_url:
-        matched_index = next((i for i, p in enumerate(posts) if is_same_post(p, start_post_obj)), None)
-        if matched_index is not None:
-            posts_to_send = list(reversed(posts[:matched_index + 1]))
-            if start_post_obj and len(start_post_obj["images"]) >= len(posts_to_send[0]["images"]):
-                posts_to_send[0] = start_post_obj
-        elif start_post_obj and (start_post_obj["text"] or start_post_obj["images"]):
-            remaining = [p for p in reversed(posts) if not is_same_post(p, start_post_obj)]
-            posts_to_send = [start_post_obj] + remaining
-        else:
-            posts_to_send = list(reversed(posts))
-    elif not seen_ids:
-        posts_to_send = [posts[0]] if posts else []
-    else:
-        # Find the newest post that matches our previously seen state
-        cutoff_idx = next((i for i, p in enumerate(posts) if is_seen_post(p, seen_set)), None)
-        if cutoff_idx is not None:
-            posts_to_send = [p for p in reversed(posts[:cutoff_idx]) if not is_seen_post(p, seen_set)]
-        elif posts:
-            # If the last seen ID rolled off the top window, send only unseen posts from the top
-            posts_to_send = [p for p in reversed(posts[:3]) if not is_seen_post(p, seen_set)]
+    # Sort oldest to newest so Discord thread reads in chronological order
+    posts_to_send.reverse()
+    if any(p.get("timestamp") for p in posts_to_send):
+        posts_to_send.sort(key=lambda x: x.get("timestamp") or now_ts)
 
     if posts_to_send:
-        print(f"Dispatching {len(posts_to_send)} post(s) to Discord in chronological order...")
+        print(f"Dispatching {len(posts_to_send)} new post(s) from the last {LOOKBACK_HOURS} hours to Discord...")
         for idx, p in enumerate(posts_to_send):
             send_to_discord(p, is_first=(idx == 0))
+            seen_ids.extend([p["id"], p["text_hash"]])
             time.sleep(1.5)
-
-    # Always record all currently visible timeline posts into state so future runs have full anchor history
-    if start_post_obj or posts_to_send or (posts and len(seen_ids) <= 2):
-        if start_post_obj:
-            seen_ids.extend([start_post_obj["id"], start_post_obj["text_hash"]])
-        for p in reversed(posts):
-            seen_ids.extend([p["id"], p["text_hash"]])
-        for p in posts_to_send:
-            seen_ids.extend([p["id"], p["text_hash"]])
         save_state(seen_ids)
     else:
-        print("No new posts since last check.")
+        print(f"No new unseen posts within the last {LOOKBACK_HOURS} hours.")
