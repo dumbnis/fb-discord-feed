@@ -144,7 +144,7 @@ def clean_extracted_lines(lines):
         stripped = line.strip()
         if stripped.lower() in UI_STOP_PHRASES:
             break
-        if any(err in stripped for err in ["很抱歉，播放此影片時發生問題", "Trouble playing this video", "所有心情：", "登入或註冊即可查看"]):
+        if any(err in stripped for err in ["很抱歉，播放此影片時發生問題", "Trouble playing this video", "所有心情：", "登入或註冊即可查看", "探索你喜愛的事物"]):
             break
         if re.fullmatch(r"\d+(\.\d+)?[KMW萬]?", stripped):
             continue
@@ -211,17 +211,12 @@ def parse_article_element(page, article, resolved_page_url):
                     image_urls.append(src)
 
     post_text = extract_1to1_caption(soup)
-    if not post_text and post_url:
-        try:
-            p2 = page.context.new_page()
-            p2.goto(post_url, wait_until="domcontentloaded", timeout=20000)
-            time.sleep(2)
-            meta = BeautifulSoup(p2.content(), "html.parser").find("meta", {"property": "og:description"})
-            if meta and meta.get("content"):
-                post_text = meta["content"].strip()
-            p2.close()
-        except Exception:
-            pass
+    if not post_text or "探索你喜愛的事物" in post_text:
+        meta = soup.find("meta", {"property": "og:description"})
+        if meta and meta.get("content"):
+            val = meta["content"].strip()
+            if "探索你喜愛的事物" not in val:
+                post_text = val
 
     norm_text = clean_alphanumeric(post_text)
     text_hash = hashlib.sha256(norm_text[:80].encode("utf-8")).hexdigest()[:12] if norm_text else ""
@@ -246,24 +241,37 @@ def fetch_direct_post(context, url):
         p.goto(url, wait_until="domcontentloaded", timeout=30000)
         time.sleep(3)
         unlock_and_dismiss_popups(p)
-        expand_all_see_more(p)
-        articles = p.locator('div[role="article"]').all()
-        if articles:
-            return parse_article_element(p, articles[0], url)
-        else:
-            soup = BeautifulSoup(p.content(), "html.parser")
-            meta = soup.find("meta", {"property": "og:description"})
-            txt = meta["content"].strip() if meta and meta.get("content") else extract_1to1_caption(soup)
-            imgs = [img["src"] for img in soup.find_all("img", src=True) if is_valid_post_image(img["src"])]
-            return {
-                "id": normalize_fb_url(url) or "direct",
-                "text_hash": "",
-                "norm_text": "",
-                "url": url.split("?")[0],
-                "text": txt,
-                "images": list(dict.fromkeys(imgs)),
-                "video_url": url if "/reel/" in url or "/videos/" in url else None
-            }
+        
+        soup = BeautifulSoup(p.content(), "html.parser")
+        
+        # Bypass login walls by checking og:description meta tag first
+        txt = ""
+        meta_desc = soup.find("meta", {"property": "og:description"})
+        if meta_desc and meta_desc.get("content"):
+            val = meta_desc["content"].strip()
+            if "探索你喜愛的事物" not in val and "登入 Facebook" not in val:
+                txt = val
+
+        if not txt:
+            articles = p.locator('div[role="article"]').all()
+            if articles:
+                res = parse_article_element(p, articles[0], url)
+                if res["text"] and "探索你喜愛的事物" not in res["text"]:
+                    return res
+            txt = extract_1to1_caption(soup)
+
+        imgs = [img["src"] for img in soup.find_all("img", src=True) if is_valid_post_image(img["src"])]
+        norm_t = clean_alphanumeric(txt)
+
+        return {
+            "id": normalize_fb_url(url) or "direct",
+            "text_hash": hashlib.sha256(norm_t[:80].encode("utf-8")).hexdigest()[:12] if norm_t else "",
+            "norm_text": norm_t[:80],
+            "url": url.split("?")[0],
+            "text": txt if "探索你喜愛的事物" not in txt else "",
+            "images": list(dict.fromkeys(imgs)),
+            "video_url": url if "/reel/" in url or "/videos/" in url else None
+        }
     except Exception as e:
         print(f"Direct scrape error: {e}")
         return None
