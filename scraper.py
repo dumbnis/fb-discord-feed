@@ -12,19 +12,36 @@ FB_PAGE_URL = os.environ.get("FB_PAGE_URL", "").strip()
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 DISCORD_THREAD_ID = os.environ.get("DISCORD_THREAD_ID", "").strip()
 
+STATE_FILE = "last_post_id.txt"
 MAX_POSTS_TO_CHECK = 10
 TARGET_WEBHOOK = f"{DISCORD_WEBHOOK_URL}?thread_id={DISCORD_THREAD_ID}"
 
 MOBILE_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.5 Mobile/15E148 Safari/604.1",
-    "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7"
+    "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Mobile/15E148 Safari/604.1",
+    "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
 }
 
 
-def to_mbasic_url(url):
+def load_state():
+    if not os.path.exists(STATE_FILE):
+        return []
+    with open(STATE_FILE, "r", encoding="utf-8") as f:
+        lines = [line.strip() for line in f.read().splitlines() if line.strip()]
+    if not lines or lines == ["none"]:
+        return []
+    return lines
+
+
+def save_state(seen_ids):
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        f.write("\n".join(seen_ids[-50:]) + "\n")
+
+
+def to_mobile_url(url):
     if not url:
         return ""
-    return url.replace("www.facebook.com", "mbasic.facebook.com").replace("m.facebook.com", "mbasic.facebook.com")
+    return url.replace("www.facebook.com", "m.facebook.com").replace("mbasic.facebook.com", "m.facebook.com")
 
 
 def normalize_fb_url(url):
@@ -52,50 +69,32 @@ def clean_alphanumeric(text):
     return re.sub(r"[\W_]+", "", text, flags=re.UNICODE)
 
 
-def fetch_mbasic_post_details(post_url):
-    m_url = to_mbasic_url(post_url)
+def fetch_mobile_post_details(post_url):
+    m_url = to_mobile_url(post_url)
     try:
         r = requests.get(m_url, headers=MOBILE_HEADERS, timeout=15)
         if r.status_code != 200:
             return None
         soup = BeautifulSoup(r.text, "html.parser")
 
-        full_story_link = None
-        for a in soup.find_all("a", href=True):
-            if any(lbl in a.get_text() for lbl in ["查看全文", "Full Story", "完整動態", "更多"]):
-                full_story_link = a["href"]
-                if not full_story_link.startswith("http"):
-                    full_story_link = f"https://mbasic.facebook.com{full_story_link}"
-                break
-
-        if full_story_link:
-            r_full = requests.get(full_story_link, headers=MOBILE_HEADERS, timeout=15)
-            if r_full.status_code == 200:
-                soup = BeautifulSoup(r_full.text, "html.parser")
-
-        text_div = soup.find("div", {"data-ft": True}) or soup.find("div", id=re.compile(r"u_0_"))
         caption = ""
-        if text_div:
-            caption = text_div.get_text(separator="\n", strip=True)
+        story_div = soup.find("div", {"data-ft": True}) or soup.find("div", {"id": "u_0_0"})
+        if story_div:
+            caption = story_div.get_text(separator="\n", strip=True)
         else:
             p_tags = soup.find_all("p")
             if p_tags:
                 caption = "\n".join([p.get_text(strip=True) for p in p_tags if p.get_text(strip=True)])
 
-        caption = re.sub(r"(讚|留言|分享|Full Story|See More|查看更多|載入中\.\.\.).*$", "", caption).strip()
-        if caption == "载入中......" or caption == "載入中......" or not caption:
-            caption = ""
+        caption = re.sub(r"(讚|留言|分享|Full Story|See More|查看更多).*$", "", caption).strip()
 
         image_urls = []
-        for a in soup.find_all("a", href=True):
-            if "/photo.php?" in a["href"] or "pictoken" in a["href"] or "/photos/" in a["href"]:
-                img_tag = a.find("img")
-                if img_tag and img_tag.get("src"):
-                    src = img_tag["src"]
-                    if "scontent" in src and "p50x50" not in src:
-                        high_res = src.replace("p50x50", "s720x720").replace("p100x100", "s720x720")
-                        if high_res not in image_urls:
-                            image_urls.append(high_res)
+        for img in soup.find_all("img", src=True):
+            src = img["src"]
+            if "scontent" in src and "p50x50" not in src and "rsrc.php" not in src:
+                high_res = src.replace("p50x50", "s720x720").replace("p100x100", "s720x720")
+                if high_res not in image_urls:
+                    image_urls.append(high_res)
 
         video_url = post_url if ("/reel/" in post_url or "/videos/" in post_url or soup.find("video")) else None
         norm_text = clean_alphanumeric(caption)
@@ -111,13 +110,13 @@ def fetch_mbasic_post_details(post_url):
             "video_url": video_url
         }
     except Exception as e:
-        print(f"Error fetching mbasic post {post_url}: {e}")
+        print(f"Error fetching mobile post {post_url}: {e}")
         return None
 
 
-def scrape_mbasic_timeline(page_url):
-    m_url = to_mbasic_url(page_url)
-    print(f"Fetching mbasic timeline: {m_url}")
+def scrape_mobile_timeline(page_url):
+    m_url = to_mobile_url(page_url)
+    print(f"Fetching mobile timeline: {m_url}")
     try:
         r = requests.get(m_url, headers=MOBILE_HEADERS, timeout=20)
         if r.status_code != 200:
@@ -131,16 +130,16 @@ def scrape_mbasic_timeline(page_url):
             href = a["href"]
             if any(p in href for p in ["/story.php?", "/posts/", "/photos/", "/videos/", "/reel/"]):
                 if "fbid=" in href or "story_fbid=" in href or "/posts/" in href or "/reel/" in href:
-                    clean_href = href if href.startswith("http") else f"https://mbasic.facebook.com{href}"
+                    clean_href = href if href.startswith("http") else f"https://m.facebook.com{href}"
                     clean_href = clean_href.split("&amp;")[0]
 
                     post_id = normalize_fb_url(clean_href)
                     if post_id and post_id not in seen_ids and len(collected_posts) < MAX_POSTS_TO_CHECK:
                         seen_ids.add(post_id)
-                        post_obj = fetch_mbasic_post_details(clean_href)
+                        post_obj = fetch_mobile_post_details(clean_href)
                         if post_obj and (post_obj["text"] or post_obj["images"] or post_obj["video_url"]):
                             collected_posts.append(post_obj)
-                            time.sleep(0.3)
+                            time.sleep(0.4)
 
         return collected_posts
     except Exception as e:
@@ -159,7 +158,7 @@ def send_to_discord(post, is_first=True):
     if post["video_url"]:
         lines.append(f"🎥 **Watch Video:** <{post['video_url']}>")
     elif post["url"]:
-        clean_web_url = post["url"].replace("mbasic.facebook.com", "www.facebook.com")
+        clean_web_url = post["url"].replace("m.facebook.com", "www.facebook.com")
         lines.append(f"🔗 **Post Link:** <{clean_web_url}>")
 
     full_text = "\n\n".join(lines).strip()
@@ -203,10 +202,58 @@ def send_to_discord(post, is_first=True):
 
 
 if __name__ == "__main__":
-    posts = scrape_mbasic_timeline(FB_PAGE_URL)
-    if posts:
-        # Send the newest post from the page
-        print(f"Dispatching latest post to Discord...")
-        send_to_discord(posts[0], is_first=True)
+    state_lines = load_state()
+    start_from_url = None
+
+    if len(state_lines) == 1 and state_lines[0].startswith("START_FROM:"):
+        start_from_url = state_lines[0].replace("START_FROM:", "", 1).strip()
+        seen_ids = []
     else:
-        print("No posts found.")
+        seen_ids = state_lines
+
+    posts = scrape_mobile_timeline(FB_PAGE_URL)
+    posts_to_send = []
+
+    start_post_obj = None
+    if start_from_url:
+        start_post_obj = fetch_mobile_post_details(start_from_url)
+
+    if start_from_url and start_post_obj:
+        matched_index = None
+        for idx, p in enumerate(posts):
+            if p["id"] == start_post_obj["id"] or (start_post_obj["text_hash"] and p["text_hash"] == start_post_obj["text_hash"]):
+                matched_index = idx
+                break
+
+        if matched_index is not None:
+            posts_to_send = list(reversed(posts[:matched_index + 1]))
+        else:
+            remaining = [p for p in reversed(posts) if p["id"] != start_post_obj["id"]]
+            posts_to_send = [start_post_obj] + remaining
+    elif not seen_ids:
+        posts_to_send = list(reversed(posts)) if posts else []
+    else:
+        for p in posts:
+            if p["id"] in seen_ids or (p["text_hash"] and p["text_hash"] in seen_ids):
+                break
+            posts_to_send.append(p)
+        posts_to_send.reverse()
+
+    if posts_to_send:
+        print(f"Dispatching {len(posts_to_send)} post(s) to Discord...")
+        for idx, p in enumerate(posts_to_send):
+            send_to_discord(p, is_first=(idx == 0))
+            time.sleep(1.5)
+
+        all_seen = set(seen_ids)
+        if start_post_obj:
+            all_seen.add(start_post_obj["id"])
+            if start_post_obj["text_hash"]:
+                all_seen.add(start_post_obj["text_hash"])
+        for p in posts:
+            all_seen.add(p["id"])
+            if p["text_hash"]:
+                all_seen.add(p["text_hash"])
+        save_state(list(all_seen))
+    else:
+        print("No new posts since last check.")
