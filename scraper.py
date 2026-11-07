@@ -6,7 +6,8 @@ import time
 import hashlib
 import requests
 from urllib.parse import unquote, urlparse, parse_qs
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString
+from playwright.sync_api import sync_playwright
 
 FB_PAGE_URL = os.environ.get("FB_PAGE_URL", "").strip()
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
@@ -16,10 +17,12 @@ STATE_FILE = "last_post_id.txt"
 MAX_POSTS_TO_CHECK = 10
 TARGET_WEBHOOK = f"{DISCORD_WEBHOOK_URL}?thread_id={DISCORD_THREAD_ID}"
 
-MOBILE_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Mobile/15E148 Safari/604.1",
-    "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
+UI_STOP_PHRASES = {
+    "顯示較少", "see less", "查看更多", "see more", "顯示更多",
+    "很抱歉，播放此影片時發生問題。", "sorry, we're having trouble playing this video.",
+    "瞭解詳情", "learn more", "所有心情：", "all reactions:",
+    "讚", "like", "留言", "comment", "分享", "share", "發送", "send",
+    "最相關", "most relevant", "撰寫公開留言⋯⋯", "write a public comment..."
 }
 
 
@@ -36,12 +39,6 @@ def load_state():
 def save_state(seen_ids):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         f.write("\n".join(seen_ids[-50:]) + "\n")
-
-
-def to_mobile_url(url):
-    if not url:
-        return ""
-    return url.replace("www.facebook.com", "m.facebook.com").replace("mbasic.facebook.com", "m.facebook.com")
 
 
 def normalize_fb_url(url):
@@ -69,172 +66,286 @@ def clean_alphanumeric(text):
     return re.sub(r"[\W_]+", "", text, flags=re.UNICODE)
 
 
-def fetch_mobile_post_details(post_url):
-    m_url = to_mobile_url(post_url)
+def is_valid_post_image(src, width=None, height=None):
+    if not src or "scontent" not in src:
+        return False
+    blocked = ["emoji.php", "p50x50", "s50x50", "p36x36", "p40x40", "p60x60", "p100x100", "rsrc.php"]
+    if any(b in src for b in blocked):
+        return False
+    if width and str(width).isdigit() and int(width) < 120:
+        return False
+    if height and str(height).isdigit() and int(height) < 120:
+        return False
+    return True
+
+
+def unlock_and_dismiss_popups(page):
     try:
-        r = requests.get(m_url, headers=MOBILE_HEADERS, timeout=15)
-        if r.status_code != 200:
-            return None
-        soup = BeautifulSoup(r.text, "html.parser")
+        page.evaluate("""() => {
+            const closeBtns = document.querySelectorAll('div[aria-label="Close"], div[aria-label="關閉"], div[role="button"][aria-label="Close"]');
+            for (const btn of closeBtns) {
+                if (btn.offsetParent !== null) { btn.click(); }
+            }
+            const dialogs = document.querySelectorAll('div[role="dialog"], div[data-nosnippet]');
+            for (const d of dialogs) {
+                if (d.innerText && (d.innerText.includes('登入') || d.innerText.includes('Log in'))) {
+                    d.remove();
+                }
+            }
+            document.documentElement.style.overflow = 'auto';
+            document.body.style.overflow = 'auto';
+        }""")
+    except Exception:
+        pass
 
-        caption = ""
-        story_div = soup.find("div", {"data-ft": True}) or soup.find("div", {"id": "u_0_0"})
-        if story_div:
-            caption = story_div.get_text(separator="\n", strip=True)
+
+def expand_all_see_more(page, container=None):
+    try:
+        target = container if container else page
+        target.evaluate("""(root) => {
+            const doc = root || document;
+            const buttons = doc.querySelectorAll('div[role="button"], span[role="button"]');
+            for (const btn of buttons) {
+                const txt = (btn.innerText || '').trim().toLowerCase();
+                if (['see more', '查看更多', '顯示更多', '更多'].includes(txt)) {
+                    btn.click();
+                }
+            }
+        }""")
+        time.sleep(0.8)
+    except Exception:
+        pass
+
+
+def prepare_dom_for_1to1_text(soup_element):
+    for img in soup_element.find_all("img"):
+        alt = img.get("alt", "")
+        src = img.get("src", "")
+        if alt and ("emoji.php" in src or len(alt) <= 4):
+            img.replace_with(NavigableString(alt))
         else:
-            p_tags = soup.find_all("p")
-            if p_tags:
-                caption = "\n".join([p.get_text(strip=True) for p in p_tags if p.get_text(strip=True)])
+            img.decompose()
 
-        caption = re.sub(r"(讚|留言|分享|Full Story|See More|查看更多).*$", "", caption).strip()
+    for a in soup_element.find_all("a", href=True):
+        href = a["href"]
+        if "l.facebook.com/l.php?u=" in href:
+            parsed = parse_qs(urlparse(href).query)
+            if "u" in parsed:
+                a.string = unquote(parsed["u"][0])
 
-        image_urls = []
+    for br in soup_element.find_all("br"):
+        br.replace_with(NavigableString("\n"))
+
+
+def clean_extracted_lines(lines):
+    cleaned = []
+    for line in lines:
+        line = re.sub(r"\s*(See less|顯示較少|See more|查看更多|顯示更多)\s*$", "", line, flags=re.IGNORECASE).rstrip()
+        stripped = line.strip()
+        if stripped.lower() in UI_STOP_PHRASES:
+            break
+        if any(err in stripped for err in ["很抱歉，播放此影片時發生問題", "Trouble playing this video", "所有心情：", "登入或註冊即可查看"]):
+            break
+        if re.fullmatch(r"\d+(\.\d+)?[KMW萬]?", stripped):
+            continue
+        cleaned.append(stripped)
+    result = "\n".join(cleaned).strip()
+    return re.sub(r"\n{3,}", "\n\n", result)
+
+
+def extract_1to1_caption(soup):
+    msg_container = (
+        soup.find("div", {"data-ad-preview": "message"})
+        or soup.find("div", {"data-ad-comet-preview": "message"})
+        or soup.find("div", {"data-ad-rendering-role": "story_message"})
+    )
+    target_root = msg_container if msg_container else soup
+    prepare_dom_for_1to1_text(target_root)
+
+    paragraphs = []
+    leaf_divs = []
+    for div in target_root.find_all("div", {"dir": "auto"}):
+        if not div.find("div", {"dir": "auto"}):
+            leaf_divs.append(div)
+
+    if leaf_divs:
+        for idx, div in enumerate(leaf_divs):
+            block_text = "".join(div.strings).strip()
+            if not block_text:
+                continue
+            prev_sib = div.find_previous_sibling()
+            has_spacer = (prev_sib and prev_sib.name == "div" and not prev_sib.get_text(strip=True)) or (idx > 0 and div.parent != leaf_divs[idx - 1].parent)
+            if has_spacer and paragraphs:
+                paragraphs.append("")
+            paragraphs.append(block_text)
+    else:
+        paragraphs = [line.strip() for line in "".join(target_root.strings).splitlines()]
+
+    return clean_extracted_lines(paragraphs)
+
+
+def parse_article_element(page, article, resolved_page_url):
+    expand_all_see_more(page, article)
+    soup = BeautifulSoup(article.inner_html(), "html.parser")
+
+    post_url = None
+    post_id = None
+    for a in soup.find_all("a", href=True):
+        href = a["href"]
+        if any(p in href for p in ["/posts/", "/permalink/", "story_fbid=", "/videos/", "/reel/", "/photos/", "fbid="]):
+            clean_href = href.split("?")[0] if ("story_fbid=" not in href and "fbid=" not in href) else href.split("&")[0]
+            if clean_href.startswith("/"):
+                clean_href = f"https://www.facebook.com{clean_href}"
+            post_url = clean_href
+            post_id = normalize_fb_url(clean_href)
+            break
+
+    video_url = post_url if (post_url and ("/videos/" in post_url or "/reel/" in post_url)) or soup.find("video") else None
+
+    image_urls = []
+    if not video_url:
         for img in soup.find_all("img", src=True):
             src = img["src"]
-            if "scontent" in src and "p50x50" not in src and "rsrc.php" not in src:
-                high_res = src.replace("p50x50", "s720x720").replace("p100x100", "s720x720")
-                if high_res not in image_urls:
-                    image_urls.append(high_res)
+            if is_valid_post_image(src, img.get("width"), img.get("height")):
+                if src not in image_urls:
+                    image_urls.append(src)
 
-        video_url = post_url if ("/reel/" in post_url or "/videos/" in post_url or soup.find("video")) else None
-        norm_text = clean_alphanumeric(caption)
-        post_id = normalize_fb_url(post_url) or hashlib.sha256(norm_text[:80].encode("utf-8")).hexdigest()[:16]
+    post_text = extract_1to1_caption(soup)
+    if not post_text and post_url:
+        try:
+            p2 = page.context.new_page()
+            p2.goto(post_url, wait_until="domcontentloaded", timeout=20000)
+            time.sleep(2)
+            meta = BeautifulSoup(p2.content(), "html.parser").find("meta", {"property": "og:description"})
+            if meta and meta.get("content"):
+                post_text = meta["content"].strip()
+            p2.close()
+        except Exception:
+            pass
 
-        return {
-            "id": post_id,
-            "text_hash": hashlib.sha256(norm_text[:80].encode("utf-8")).hexdigest()[:12] if norm_text else "",
-            "norm_text": norm_text[:80],
-            "url": post_url.split("?")[0],
-            "text": caption,
-            "images": image_urls,
-            "video_url": video_url
-        }
-    except Exception as e:
-        print(f"Error fetching mobile post {post_url}: {e}")
-        return None
+    norm_text = clean_alphanumeric(post_text)
+    text_hash = hashlib.sha256(norm_text[:80].encode("utf-8")).hexdigest()[:12] if norm_text else ""
+    if not post_id:
+        post_id = text_hash or hashlib.sha256(str(time.time()).encode("utf-8")).hexdigest()[:16]
+
+    return {
+        "id": post_id,
+        "text_hash": text_hash,
+        "norm_text": norm_text[:80],
+        "url": post_url or resolved_page_url,
+        "text": post_text,
+        "images": image_urls,
+        "video_url": video_url
+    }
 
 
-def scrape_mobile_timeline(page_url):
-    m_url = to_mobile_url(page_url)
-    print(f"Fetching mobile timeline: {m_url}")
+def fetch_direct_post(context, url):
+    print(f"Scraping direct URL: {url}")
+    p = context.new_page()
     try:
-        r = requests.get(m_url, headers=MOBILE_HEADERS, timeout=20)
-        if r.status_code != 200:
-            raise RuntimeError(f"HTTP status {r.status_code}")
-
-        soup = BeautifulSoup(r.text, "html.parser")
-        collected_posts = []
-        seen_ids = set()
-
-        for a in soup.find_all("a", href=True):
-            href = a["href"]
-            if any(p in href for p in ["/story.php?", "/posts/", "/photos/", "/videos/", "/reel/"]):
-                if "fbid=" in href or "story_fbid=" in href or "/posts/" in href or "/reel/" in href:
-                    clean_href = href if href.startswith("http") else f"https://m.facebook.com{href}"
-                    clean_href = clean_href.split("&amp;")[0]
-
-                    post_id = normalize_fb_url(clean_href)
-                    if post_id and post_id not in seen_ids and len(collected_posts) < MAX_POSTS_TO_CHECK:
-                        seen_ids.add(post_id)
-                        post_obj = fetch_mobile_post_details(clean_href)
-                        if post_obj and (post_obj["text"] or post_obj["images"] or post_obj["video_url"]):
-                            collected_posts.append(post_obj)
-                            time.sleep(0.4)
-
-        return collected_posts
+        p.goto(url, wait_until="domcontentloaded", timeout=30000)
+        time.sleep(3)
+        unlock_and_dismiss_popups(p)
+        expand_all_see_more(p)
+        articles = p.locator('div[role="article"]').all()
+        if articles:
+            return parse_article_element(p, articles[0], url)
+        else:
+            soup = BeautifulSoup(p.content(), "html.parser")
+            meta = soup.find("meta", {"property": "og:description"})
+            txt = meta["content"].strip() if meta and meta.get("content") else extract_1to1_caption(soup)
+            imgs = [img["src"] for img in soup.find_all("img", src=True) if is_valid_post_image(img["src"])]
+            return {
+                "id": normalize_fb_url(url) or "direct",
+                "text_hash": "",
+                "norm_text": "",
+                "url": url.split("?")[0],
+                "text": txt,
+                "images": list(dict.fromkeys(imgs)),
+                "video_url": url if "/reel/" in url or "/videos/" in url else None
+            }
     except Exception as e:
-        print(f"Timeline scrape error: {e}")
-        return []
+        print(f"Direct scrape error: {e}")
+        return None
+    finally:
+        p.close()
 
 
 def send_to_discord(post, is_first=True):
     lines = []
     if not is_first:
         lines.append("---")
-
     if post["text"]:
         lines.append(post["text"])
-
     if post["video_url"]:
         lines.append(f"🎥 **Watch Video:** <{post['video_url']}>")
     elif post["url"]:
-        clean_web_url = post["url"].replace("m.facebook.com", "www.facebook.com")
-        lines.append(f"🔗 **Post Link:** <{clean_web_url}>")
+        lines.append(f"🔗 **Post Link:** <{post['url']}>")
 
     full_text = "\n\n".join(lines).strip()
-
     if full_text:
-        for start_idx in range(0, len(full_text), 1950):
-            chunk = full_text[start_idx:start_idx + 1950]
-            payload = {
-                "content": chunk,
-                "flags": 4
-            }
-            r = requests.post(TARGET_WEBHOOK, json=payload, timeout=20)
-            r.raise_for_status()
+        for i in range(0, len(full_text), 1950):
+            requests.post(TARGET_WEBHOOK, json={"content": full_text[i:i+1950], "flags": 4}, timeout=20)
             time.sleep(0.4)
 
     images = post.get("images", [])
-    if not images:
-        return
-
-    downloaded_files = []
-    for idx, img_url in enumerate(images):
-        try:
-            img_resp = requests.get(img_url, headers=MOBILE_HEADERS, timeout=15)
-            if img_resp.status_code == 200 and len(img_resp.content) > 1500:
-                downloaded_files.append((f"image_{idx + 1}.jpg", img_resp.content))
-        except Exception:
-            pass
-
-    if not downloaded_files:
-        return
-
-    batch_size = 10
-    for batch_start in range(0, len(downloaded_files), batch_size):
-        batch = downloaded_files[batch_start:batch_start + batch_size]
-        files_payload = {
-            f"file{i}": (filename, io.BytesIO(raw_bytes), "image/jpeg")
-            for i, (filename, raw_bytes) in enumerate(batch)
-        }
-        r_img = requests.post(TARGET_WEBHOOK, files=files_payload, timeout=60)
-        r_img.raise_for_status()
+    if images:
+        files = {}
+        for idx, img_url in enumerate(images[:10]):
+            try:
+                res = requests.get(img_url, timeout=10)
+                if res.status_code == 200 and len(res.content) > 1500:
+                    files[f"file{idx}"] = (f"img_{idx}.jpg", io.BytesIO(res.content), "image/jpeg")
+            except Exception:
+                pass
+        if files:
+            requests.post(TARGET_WEBHOOK, files=files, timeout=60)
 
 
 if __name__ == "__main__":
     state_lines = load_state()
-    start_from_url = None
+    start_from_url = state_lines[0].replace("START_FROM:", "", 1).strip() if (len(state_lines) == 1 and state_lines[0].startswith("START_FROM:")) else None
+    seen_ids = state_lines if not start_from_url else []
 
-    if len(state_lines) == 1 and state_lines[0].startswith("START_FROM:"):
-        start_from_url = state_lines[0].replace("START_FROM:", "", 1).strip()
-        seen_ids = []
-    else:
-        seen_ids = state_lines
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            viewport={"width": 1280, "height": 1000},
+            locale="zh-TW"
+        )
 
-    posts = scrape_mobile_timeline(FB_PAGE_URL)
+        start_post = fetch_direct_post(context, start_from_url) if start_from_url else None
+
+        page = context.new_page()
+        page.goto(FB_PAGE_URL, wait_until="domcontentloaded", timeout=45000)
+        time.sleep(4)
+        unlock_and_dismiss_popups(page)
+
+        posts = []
+        for _ in range(3):
+            unlock_and_dismiss_popups(page)
+            expand_all_see_more(page)
+            for article in page.locator('div[role="article"]').all():
+                try:
+                    data = parse_article_element(page, article, FB_PAGE_URL)
+                    if (data["text"] or data["images"] or data["video_url"]) and data["id"] not in [x["id"] for x in posts]:
+                        posts.append(data)
+                except Exception:
+                    pass
+            page.evaluate("window.scrollBy(0, 1000)")
+            time.sleep(1.5)
+
+        browser.close()
+
     posts_to_send = []
-
-    start_post_obj = None
-    if start_from_url:
-        start_post_obj = fetch_mobile_post_details(start_from_url)
-
-    if start_from_url and start_post_obj:
-        matched_index = None
-        for idx, p in enumerate(posts):
-            if p["id"] == start_post_obj["id"] or (start_post_obj["text_hash"] and p["text_hash"] == start_post_obj["text_hash"]):
-                matched_index = idx
-                break
-
-        if matched_index is not None:
-            posts_to_send = list(reversed(posts[:matched_index + 1]))
-        else:
-            remaining = [p for p in reversed(posts) if p["id"] != start_post_obj["id"]]
-            posts_to_send = [start_post_obj] + remaining
+    if start_post:
+        posts_to_send = [start_post] + [x for x in reversed(posts) if x["id"] != start_post["id"]]
     elif not seen_ids:
         posts_to_send = list(reversed(posts)) if posts else []
     else:
         for p in posts:
-            if p["id"] in seen_ids or (p["text_hash"] and p["text_hash"] in seen_ids):
+            if p["id"] in seen_ids or p["text_hash"] in seen_ids:
                 break
             posts_to_send.append(p)
         posts_to_send.reverse()
@@ -246,14 +357,8 @@ if __name__ == "__main__":
             time.sleep(1.5)
 
         all_seen = set(seen_ids)
-        if start_post_obj:
-            all_seen.add(start_post_obj["id"])
-            if start_post_obj["text_hash"]:
-                all_seen.add(start_post_obj["text_hash"])
+        if start_post:
+            all_seen.add(start_post["id"])
         for p in posts:
             all_seen.add(p["id"])
-            if p["text_hash"]:
-                all_seen.add(p["text_hash"])
         save_state(list(all_seen))
-    else:
-        print("No new posts since last check.")
