@@ -98,6 +98,108 @@ def is_valid_post_image(src, width=None, height=None):
     return True
 
 
+def extract_best_img_url(img_tag):
+    """Picks the highest resolution URL from srcset if available, otherwise falls back to src."""
+    srcset = img_tag.get("srcset", "").strip()
+    if srcset:
+        best_url = None
+        max_w = -1
+        for part in srcset.split(","):
+            tokens = part.strip().split()
+            if not tokens:
+                continue
+            url_candidate = tokens[0].replace("&amp;", "&")
+            w = 0
+            if len(tokens) > 1 and tokens[1].endswith("w") and tokens[1][:-1].isdigit():
+                w = int(tokens[1][:-1])
+            if w >= max_w:
+                max_w = w
+                best_url = url_candidate
+        if best_url and "scontent" in best_url:
+            return best_url
+    return img_tag.get("src", "").replace("&amp;", "&")
+
+
+def get_image_file_id(url):
+    """Extracts the unique numeric asset ID from a Facebook CDN URL to prevent duplicate resolutions of the same image."""
+    m = re.search(r"/(\d+_\d+_\d+_[a-zA-Z])\.(?:jpg|png|webp)", url)
+    if m:
+        return m.group(1)
+    return url.split("?")[0]
+
+
+def upgrade_images_to_hd(context, soup, initial_urls):
+    """
+    Checks if the post contains direct photo links (/photo/?fbid=... or /photos/...)
+    and fetches the full-resolution image directly from Facebook's photo viewer.
+    """
+    photo_links = []
+    for a in soup.find_all("a", href=True):
+        href = a["href"].replace("&amp;", "&")
+        if ("/photo/" in href or "/photo.php" in href or "/photos/" in href) and ("fbid=" in href or "/photos/" in href):
+            full_href = f"https://www.facebook.com{href}" if href.startswith("/") else href
+            # Strip noisy tracking params but keep fbid and set
+            parsed = urlparse(full_href)
+            qs = parse_qs(parsed.query)
+            if "fbid" in qs:
+                clean_photo_url = f"https://www.facebook.com/photo/?fbid={qs['fbid'][0]}"
+                if "set" in qs:
+                    clean_photo_url += f"&set={qs['set'][0]}"
+            else:
+                clean_photo_url = full_href.split("?")[0]
+            if clean_photo_url not in photo_links:
+                photo_links.append(clean_photo_url)
+
+    if not photo_links:
+        return initial_urls
+
+    hd_urls = []
+    seen_file_ids = set()
+    p = context.new_page()
+    try:
+        for link in photo_links[:10]:
+            try:
+                p.goto(link, wait_until="domcontentloaded", timeout=20000)
+                time.sleep(1.8)
+                dismiss_login_popups(p)
+                p_soup = BeautifulSoup(p.content(), "html.parser")
+
+                # 1. Check og:image first (often holds the full 1080p/2048p uncropped image on photo pages)
+                best_candidate = None
+                og_img = p_soup.find("meta", {"property": "og:image"})
+                if og_img and og_img.get("content") and is_valid_post_image(og_img["content"]):
+                    best_candidate = og_img["content"].replace("&amp;", "&")
+
+                # 2. Check the largest rendered img element in the photo viewer
+                for img in p_soup.find_all("img"):
+                    candidate = extract_best_img_url(img)
+                    if is_valid_post_image(candidate, img.get("width"), img.get("height")):
+                        # Prefer images without restrictive 'p' or 's' crop dimensions in URL path
+                        if not best_candidate or (
+                            not re.search(r"/[ps]\d+x\d+/", candidate) and re.search(r"/[ps]\d+x\d+/", best_candidate)
+                        ):
+                            best_candidate = candidate
+
+                if best_candidate:
+                    fid = get_image_file_id(best_candidate)
+                    if fid not in seen_file_ids:
+                        seen_file_ids.add(fid)
+                        hd_urls.append(best_candidate)
+            except Exception:
+                continue
+    finally:
+        p.close()
+
+    # Append any initial images that weren't already covered by the HD photo links
+    for u in initial_urls:
+        fid = get_image_file_id(u)
+        if fid not in seen_file_ids:
+            seen_file_ids.add(fid)
+            hd_urls.append(u)
+
+    return hd_urls if hd_urls else initial_urls
+
+
 def prepare_playwright_cookies(raw_json_str):
     cookies = json.loads(raw_json_str)
     valid_cookies = []
@@ -277,12 +379,18 @@ def parse_single_article(page, article, resolved_page_url):
                 break
 
     image_urls = []
+    seen_fids = set()
     if not video_url:
-        for img in soup.find_all("img", src=True):
-            src = img["src"]
+        for img in soup.find_all("img"):
+            src = extract_best_img_url(img)
             if is_valid_post_image(src, img.get("width"), img.get("height")):
-                if src not in image_urls:
+                fid = get_image_file_id(src)
+                if fid not in seen_fids:
+                    seen_fids.add(fid)
                     image_urls.append(src)
+
+        if image_urls:
+            image_urls = upgrade_images_to_hd(page.context, soup, image_urls)
 
     post_text = extract_1to1_caption(soup, allow_fallback_root=True)
 
@@ -303,9 +411,9 @@ def parse_single_article(page, article, resolved_page_url):
 
 
 def scrape_via_embed_plugin(context, target_url):
-    """Uses Facebook's official public Post Embed endpoint (/plugins/post.php) which bypasses guest login walls."""
+    """Uses Facebook's official public Post Embed endpoint (/plugins/post.php) at max 750px width + HD photo upgrade."""
     clean_url = target_url.split("?")[0].strip()
-    embed_url = f"https://www.facebook.com/plugins/post.php?href={quote(clean_url, safe='')}&show_text=true&width=500"
+    embed_url = f"https://www.facebook.com/plugins/post.php?href={quote(clean_url, safe='')}&show_text=true&width=750"
     print(f"Scraping via Embed Plugin endpoint: {embed_url}")
     p = context.new_page()
     try:
@@ -315,12 +423,18 @@ def scrape_via_embed_plugin(context, target_url):
 
         soup = BeautifulSoup(p.content(), "html.parser")
         image_urls = []
-        for img in soup.find_all("img", src=True):
-            src = img["src"]
-            if is_valid_post_image(src, img.get("width"), img.get("height")) and src not in image_urls:
-                image_urls.append(src)
+        seen_fids = set()
+        for img in soup.find_all("img"):
+            src = extract_best_img_url(img)
+            if is_valid_post_image(src, img.get("width"), img.get("height")):
+                fid = get_image_file_id(src)
+                if fid not in seen_fids:
+                    seen_fids.add(fid)
+                    image_urls.append(src)
 
-        # In embed view, caption is inside class _5pbx userContent or p tags
+        if image_urls:
+            image_urls = upgrade_images_to_hd(context, soup, image_urls)
+
         msg_div = (
             soup.find("div", class_=re.compile(r"userContent|_5pbx"))
             or soup.find("div", {"data-ad-preview": "message"})
@@ -353,13 +467,11 @@ def scrape_direct_post_url(context, target_url):
     clean_target = target_url.split("?")[0].strip()
     print(f"Directly scraping START_FROM post URL: {clean_target}")
 
-    # 1. Try Facebook Embed Plugin first (100% immune to login walls on public posts)
     embed_result = scrape_via_embed_plugin(context, clean_target)
     if embed_result and embed_result["text"] and "..." not in embed_result["text"][-8:] and embed_result["images"]:
-        print(f"Extracted full post via Embed Plugin! ID: {embed_result['id']} | Images: {len(embed_result['images'])}")
+        print(f"Extracted full HD post via Embed Plugin! ID: {embed_result['id']} | Images: {len(embed_result['images'])}")
         return embed_result
 
-    # 2. Try standard Playwright page load
     p = context.new_page()
     scraped_post = None
     try:
@@ -376,14 +488,13 @@ def scrape_direct_post_url(context, target_url):
                 if candidate["text"] and not is_login_wall_text(candidate["text"]):
                     scraped_post = candidate
 
-        # Merge best text & images between embed_result and direct page
         if embed_result:
             if not scraped_post:
                 scraped_post = embed_result
             else:
                 if len(embed_result["text"]) > len(scraped_post["text"]):
                     scraped_post["text"] = embed_result["text"]
-                if len(embed_result["images"]) > len(scraped_post["images"]):
+                if len(embed_result["images"]) >= len(scraped_post["images"]):
                     scraped_post["images"] = embed_result["images"]
 
         if scraped_post and (scraped_post["text"] or scraped_post["images"]):
@@ -400,9 +511,11 @@ def scrape_direct_post_url(context, target_url):
 def scrape_recent_fb_posts(page_url, start_from_url=None):
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
+        # device_scale_factor=2 (Retina HiDPI) forces Facebook to serve 2x/4x HD images in the DOM
         context = browser.new_context(
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            viewport={"width": 1280, "height": 1000},
+            viewport={"width": 1440, "height": 1080},
+            device_scale_factor=2,
             locale="zh-TW"
         )
 
@@ -472,7 +585,6 @@ def scrape_recent_fb_posts(page_url, start_from_url=None):
 
 
 def send_to_discord(post, is_first=True):
-    # If this is the 2nd+ post in a multi-post batch, send a standalone divider line first
     if not is_first:
         requests.post(TARGET_WEBHOOK, json={"content": "---", "flags": 4}, timeout=15)
         time.sleep(0.4)
@@ -507,9 +619,12 @@ def send_to_discord(post, is_first=True):
     downloaded_files = []
     for idx, img_url in enumerate(images):
         try:
-            img_resp = requests.get(img_url, timeout=15)
+            img_resp = requests.get(img_url, timeout=20)
             if img_resp.status_code == 200 and len(img_resp.content) > 1500:
-                downloaded_files.append((f"image_{idx + 1}.jpg", img_resp.content))
+                content_type = img_resp.headers.get("Content-Type", "image/jpeg")
+                ext = "png" if "png" in content_type else "jpg"
+                downloaded_files.append((f"image_{idx + 1}.{ext}", img_resp.content, content_type))
+                print(f"  Downloaded HD image #{idx + 1} ({len(img_resp.content) // 1024} KB)")
         except Exception as e:
             print(f"Warning: Failed to download image #{idx + 1}: {e}")
 
@@ -520,12 +635,12 @@ def send_to_discord(post, is_first=True):
     for batch_start in range(0, len(downloaded_files), batch_size):
         batch = downloaded_files[batch_start:batch_start + batch_size]
         files_payload = {
-            f"file{i}": (filename, io.BytesIO(raw_bytes), "image/jpeg")
-            for i, (filename, raw_bytes) in enumerate(batch)
+            f"file{i}": (filename, io.BytesIO(raw_bytes), mime)
+            for i, (filename, raw_bytes, mime) in enumerate(batch)
         }
         r_img = requests.post(TARGET_WEBHOOK, files=files_payload, timeout=60)
         r_img.raise_for_status()
-        print(f"Uploaded {len(batch)} image(s) in a single Discord message.")
+        print(f"Uploaded {len(batch)} HD image(s) in a single Discord message.")
 
 
 if __name__ == "__main__":
