@@ -6,12 +6,6 @@ on:
     - cron: '0 0-1,15-23 * * *'
   workflow_dispatch:
 
-permissions:
-  contents: write
-
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-
 jobs:
   scrape-and-post:
     runs-on: ubuntu-24.04
@@ -26,34 +20,12 @@ jobs:
           python-version: '3.12'
           cache: 'pip'
 
-      - name: Cache Playwright Chromium Binary
-        id: playwright-cache
-        uses: actions/cache@v5
-        with:
-          path: ~/.cache/ms-playwright
-          key: ${{ runner.os }}-playwright-1.49.1
-
       - name: Install dependencies
-        run: |
-          pip install -r requirements.txt
-          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
-            playwright install --with-deps chromium
-          else
-            playwright install-deps chromium
-          fi
+        run: pip install requests beautifulsoup4
 
       - name: Run Scraper
         env:
           FB_PAGE_URL: ${{ secrets.FB_PAGE_URL }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           DISCORD_THREAD_ID: ${{ secrets.DISCORD_THREAD_ID }}
-          FB_COOKIES_JSON: ${{ secrets.FB_COOKIES_JSON }}
         run: python scraper.py
-
-      - name: Commit updated post ID
-        run: |
-          git config --local user.email "github-actions[bot]@users.noreply.github.com"
-          git config --local user.name "github-actions[bot]"
-          git add last_post_id.txt
-          git diff --staged --quiet || git commit -m "Update last seen Facebook post ID"
-          git push
