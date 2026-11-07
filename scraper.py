@@ -34,7 +34,7 @@ def load_state():
 
 def save_state(seen_ids):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        f.write("\n".join(seen_ids[-40:]) + "\n")
+        f.write("\n".join(seen_ids[-50:]) + "\n")
 
 
 def to_mbasic_url(url):
@@ -76,6 +76,19 @@ def fetch_mbasic_post_details(post_url):
             return None
         soup = BeautifulSoup(r.text, "html.parser")
 
+        full_story_link = None
+        for a in soup.find_all("a", href=True):
+            if any(lbl in a.get_text() for lbl in ["查看全文", "Full Story", "完整動態", "更多"]):
+                full_story_link = a["href"]
+                if not full_story_link.startswith("http"):
+                    full_story_link = f"https://mbasic.facebook.com{full_story_link}"
+                break
+
+        if full_story_link:
+            r_full = requests.get(full_story_link, headers=MOBILE_HEADERS, timeout=15)
+            if r_full.status_code == 200:
+                soup = BeautifulSoup(r_full.text, "html.parser")
+
         text_div = soup.find("div", {"data-ft": True}) or soup.find("div", id=re.compile(r"u_0_"))
         caption = ""
         if text_div:
@@ -85,7 +98,9 @@ def fetch_mbasic_post_details(post_url):
             if p_tags:
                 caption = "\n".join([p.get_text(strip=True) for p in p_tags if p.get_text(strip=True)])
 
-        caption = re.sub(r"(讚|留言|分享|Full Story|See More|查看更多).*$", "", caption).strip()
+        caption = re.sub(r"(讚|留言|分享|Full Story|See More|查看更多|載入中\.\.\.).*$", "", caption).strip()
+        if caption == "载入中......" or caption == "載入中......" or not caption:
+            caption = ""
 
         image_urls = []
         for a in soup.find_all("a", href=True):
@@ -141,7 +156,7 @@ def scrape_mbasic_timeline(page_url):
                         post_obj = fetch_mbasic_post_details(clean_href)
                         if post_obj and (post_obj["text"] or post_obj["images"] or post_obj["video_url"]):
                             collected_posts.append(post_obj)
-                            time.sleep(0.5)
+                            time.sleep(0.3)
 
         return collected_posts
     except Exception as e:
@@ -174,7 +189,7 @@ def send_to_discord(post, is_first=True):
             }
             r = requests.post(TARGET_WEBHOOK, json=payload, timeout=20)
             r.raise_for_status()
-            time.sleep(0.5)
+            time.sleep(0.4)
 
     images = post.get("images", [])
     if not images:
@@ -228,12 +243,15 @@ if __name__ == "__main__":
                 break
 
         if matched_index is not None:
+            # Send from the matched start post up to the newest post in chronological order
             posts_to_send = list(reversed(posts[:matched_index + 1]))
         else:
+            # Send start post followed by all timeline posts
             remaining = [p for p in reversed(posts) if p["id"] != start_post_obj["id"]]
             posts_to_send = [start_post_obj] + remaining
     elif not seen_ids:
-        posts_to_send = [posts[0]] if posts else []
+        # First ever run: send all collected timeline posts so nothing is missed
+        posts_to_send = list(reversed(posts)) if posts else []
     else:
         for p in posts:
             if p["id"] in seen_ids or (p["text_hash"] and p["text_hash"] in seen_ids):
@@ -242,9 +260,10 @@ if __name__ == "__main__":
         posts_to_send.reverse()
 
     if posts_to_send:
+        print(f"Dispatching {len(posts_to_send)} post(s) to Discord...")
         for idx, p in enumerate(posts_to_send):
             send_to_discord(p, is_first=(idx == 0))
-            time.sleep(2)
+            time.sleep(1.5)
 
         if start_post_obj:
             seen_ids.append(start_post_obj["id"])
@@ -256,3 +275,5 @@ if __name__ == "__main__":
             if p["text_hash"] and p["text_hash"] not in seen_ids:
                 seen_ids.append(p["text_hash"])
         save_state(seen_ids)
+    else:
+        print("No new posts since last check.")
