@@ -12,7 +12,6 @@ FB_PAGE_URL = os.environ.get("FB_PAGE_URL", "").strip()
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 DISCORD_THREAD_ID = os.environ.get("DISCORD_THREAD_ID", "").strip()
 
-STATE_FILE = "last_post_id.txt"
 MAX_POSTS_TO_CHECK = 10
 TARGET_WEBHOOK = f"{DISCORD_WEBHOOK_URL}?thread_id={DISCORD_THREAD_ID}"
 
@@ -20,21 +19,6 @@ MOBILE_HEADERS = {
     "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.5 Mobile/15E148 Safari/604.1",
     "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7"
 }
-
-
-def load_state():
-    if not os.path.exists(STATE_FILE):
-        return []
-    with open(STATE_FILE, "r", encoding="utf-8") as f:
-        lines = [line.strip() for line in f.read().splitlines() if line.strip()]
-    if not lines or lines == ["none"]:
-        return []
-    return lines
-
-
-def save_state(seen_ids):
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        f.write("\n".join(seen_ids[-50:]) + "\n")
 
 
 def to_mbasic_url(url):
@@ -219,61 +203,10 @@ def send_to_discord(post, is_first=True):
 
 
 if __name__ == "__main__":
-    state_lines = load_state()
-    start_from_url = None
-
-    if len(state_lines) == 1 and state_lines[0].startswith("START_FROM:"):
-        start_from_url = state_lines[0].replace("START_FROM:", "", 1).strip()
-        seen_ids = []
-    else:
-        seen_ids = state_lines
-
     posts = scrape_mbasic_timeline(FB_PAGE_URL)
-    posts_to_send = []
-
-    start_post_obj = None
-    if start_from_url:
-        start_post_obj = fetch_mbasic_post_details(start_from_url)
-
-    if start_from_url and start_post_obj:
-        matched_index = None
-        for idx, p in enumerate(posts):
-            if p["id"] == start_post_obj["id"] or (start_post_obj["text_hash"] and p["text_hash"] == start_post_obj["text_hash"]):
-                matched_index = idx
-                break
-
-        if matched_index is not None:
-            # Send from the matched start post up to the newest post in chronological order
-            posts_to_send = list(reversed(posts[:matched_index + 1]))
-        else:
-            # Send start post followed by all timeline posts
-            remaining = [p for p in reversed(posts) if p["id"] != start_post_obj["id"]]
-            posts_to_send = [start_post_obj] + remaining
-    elif not seen_ids:
-        # First ever run: send all collected timeline posts so nothing is missed
-        posts_to_send = list(reversed(posts)) if posts else []
+    if posts:
+        # Send the newest post from the page
+        print(f"Dispatching latest post to Discord...")
+        send_to_discord(posts[0], is_first=True)
     else:
-        for p in posts:
-            if p["id"] in seen_ids or (p["text_hash"] and p["text_hash"] in seen_ids):
-                break
-            posts_to_send.append(p)
-        posts_to_send.reverse()
-
-    if posts_to_send:
-        print(f"Dispatching {len(posts_to_send)} post(s) to Discord...")
-        for idx, p in enumerate(posts_to_send):
-            send_to_discord(p, is_first=(idx == 0))
-            time.sleep(1.5)
-
-        if start_post_obj:
-            seen_ids.append(start_post_obj["id"])
-            if start_post_obj["text_hash"]:
-                seen_ids.append(start_post_obj["text_hash"])
-        for p in reversed(posts):
-            if p["id"] not in seen_ids:
-                seen_ids.append(p["id"])
-            if p["text_hash"] and p["text_hash"] not in seen_ids:
-                seen_ids.append(p["text_hash"])
-        save_state(seen_ids)
-    else:
-        print("No new posts since last check.")
+        print("No posts found.")
