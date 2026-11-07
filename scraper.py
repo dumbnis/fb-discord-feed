@@ -42,28 +42,6 @@ def save_state(seen_ids):
         f.write("\n".join(seen_ids[-40:]) + "\n")
 
 
-def resolve_share_url_via_http(url):
-    if "/share/" not in url:
-        return url
-    try:
-        headers = {
-            "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
-            "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8"
-        }
-        r = requests.get(url, headers=headers, allow_redirects=True, timeout=15)
-        final_url = r.url
-        if "login" in final_url and "next=" in final_url:
-            parsed_q = parse_qs(urlparse(final_url).query)
-            if "next" in parsed_q:
-                final_url = unquote(parsed_q["next"][0])
-        m = re.search(r'<meta[^>]+property=["\']og:url["\'][^>]+content=["\']([^"\']+)["\']', r.text)
-        if m:
-            final_url = unquote(m.group(1)).replace("&amp;", "&")
-        return final_url
-    except Exception:
-        return url
-
-
 def normalize_fb_url(url):
     if not url:
         return ""
@@ -314,11 +292,11 @@ def parse_single_article(page, article, resolved_page_url):
 
 
 def scrape_direct_post_url(context, target_url):
-    resolved_target = resolve_share_url_via_http(target_url)
+    print(f"Directly scraping START_FROM post URL: {target_url}")
     p = context.new_page()
     scraped_post = None
     try:
-        p.goto(resolved_target, wait_until="domcontentloaded", timeout=45000)
+        p.goto(target_url, wait_until="domcontentloaded", timeout=45000)
         time.sleep(4)
         unlock_and_dismiss_popups(p)
         expand_all_see_more(p)
@@ -355,23 +333,7 @@ def scrape_direct_post_url(context, target_url):
     return scraped_post
 
 
-def prepare_playwright_cookies(raw_json_str):
-    cookies = json.loads(raw_json_str)
-    valid_cookies = []
-    for c in cookies:
-        cookie = {
-            "name": c["name"],
-            "value": c["value"],
-            "domain": c.get("domain", ".facebook.com"),
-            "path": c.get("path", "/"),
-            "secure": bool(c.get("secure", True)),
-            "httpOnly": bool(c.get("httpOnly", False))
-        }
-        valid_cookies.append(cookie)
-    return valid_cookies
-
-
-def scrape_recent_fb_posts(page_url, start_from_url=None):
+def scrape_recent_fb_posts(page_url):
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         context = browser.new_context(
@@ -382,13 +344,19 @@ def scrape_recent_fb_posts(page_url, start_from_url=None):
 
         if FB_COOKIES_JSON:
             try:
-                context.add_cookies(prepare_playwright_cookies(FB_COOKIES_JSON))
+                cookies = json.loads(FB_COOKIES_JSON)
+                context.add_cookies([
+                    {
+                        "name": c["name"],
+                        "value": c["value"],
+                        "domain": c.get("domain", ".facebook.com"),
+                        "path": c.get("path", "/"),
+                        "secure": bool(c.get("secure", True)),
+                        "httpOnly": bool(c.get("httpOnly", False))
+                    } for c in cookies
+                ])
             except Exception:
                 pass
-
-        start_post_obj = None
-        if start_from_url:
-            start_post_obj = scrape_direct_post_url(context, start_from_url)
 
         page = context.new_page()
         page.goto(page_url, wait_until="domcontentloaded", timeout=60000)
@@ -436,13 +404,11 @@ def scrape_recent_fb_posts(page_url, start_from_url=None):
 
         browser.close()
 
-    return collected_posts, start_post_obj
+    return collected_posts
 
 
 def send_to_discord(post, is_first=True):
     lines = []
-    
-    # Insert a horizontal divider between multiple posts sent in the same batch
     if not is_first:
         lines.append("---")
 
@@ -497,49 +463,44 @@ def send_to_discord(post, is_first=True):
 if __name__ == "__main__":
     state_lines = load_state()
     start_from_url = None
-    start_from_text = None
 
     if len(state_lines) == 1 and state_lines[0].startswith("START_FROM:"):
         start_from_url = state_lines[0].replace("START_FROM:", "", 1).strip()
         seen_ids = []
-    elif len(state_lines) == 1 and state_lines[0].startswith("START_TEXT:"):
-        start_from_text = clean_alphanumeric(state_lines[0].replace("START_TEXT:", "", 1).strip())
-        seen_ids = []
     else:
         seen_ids = state_lines
 
-    posts, start_post_obj = scrape_recent_fb_posts(FB_PAGE_URL, start_from_url)
+    # 1. Scrape timeline posts
+posts = scrape_recent_fb_posts(FB_PAGE_URL)
     posts_to_send = []
 
-    if start_from_text:
+    # 2. If a START_FROM permalink was provided, scrape it directly and ensure it's included
+    start_post_obj = None
+    if start_from_url:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context(
+                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                viewport={"width": 1280, "height": 1000},
+                locale="zh-TW"
+            )
+            start_post_obj = scrape_direct_post_url(context, start_from_url)
+            browser.close()
+
+    if start_from_url and start_post_obj:
+        # Find if the start post is already in the timeline list
         matched_index = None
         for idx, p in enumerate(posts):
-            if start_from_text in p["norm_text"] or start_from_text in clean_alphanumeric(p["text"]):
+            if p["id"] == start_post_obj["id"] or (start_post_obj["text_hash"] and p["text_hash"] == start_post_obj["text_hash"]):
                 matched_index = idx
                 break
-        if matched_index is not None:
-            posts_to_send = list(reversed(posts[:matched_index + 1]))
-        else:
-            posts_to_send = list(reversed(posts))
-    elif start_from_url:
-        matched_index = None
-        if start_post_obj:
-            for idx, p in enumerate(posts):
-                if (
-                    p["id"] == start_post_obj["id"]
-                    or (p["text_hash"] and p["text_hash"] == start_post_obj["text_hash"])
-                    or (start_post_obj["norm_text"] and start_post_obj["norm_text"][:20] in p["norm_text"])
-                ):
-                    matched_index = idx
-                    break
 
         if matched_index is not None:
             posts_to_send = list(reversed(posts[:matched_index + 1]))
-        elif start_post_obj and (start_post_obj["text"] or start_post_obj["images"]):
+        else:
+            # If timeline feed only had the newest post, explicitly combine start post + timeline posts
             remaining = [p for p in reversed(posts) if p["id"] != start_post_obj["id"]]
             posts_to_send = [start_post_obj] + remaining
-        else:
-            posts_to_send = list(reversed(posts))
     elif not seen_ids:
         posts_to_send = [posts[0]] if posts else []
     else:
