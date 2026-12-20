@@ -31,19 +31,23 @@ Configure these under **Settings → Secrets and variables → Actions**:
 | `HEARTBEAT_URL` | No | Optional URL pinged on every successful run (e.g. Healthchecks.io) |
 | `ERROR_WEBHOOK_URL` | No | Optional Discord webhook for fatal crash alerts |
 
+Optional repository variable (**Settings → Secrets and variables → Actions → Variables**):
+- `VIDEO_EMBED_DOMAIN` (default: `facebed.com`) — rewrites Facebook video/Reel URLs so videos play directly inside Discord without downloading or uploading video files. Set to empty string to disable.
+
 ---
 
-## Reliable 15-Minute Scheduling (Fixing GitHub Actions Cron Delays)
+## Fast 2-Minute Scheduling (Unlimited Free Minutes on Public Repo)
 
-GitHub Actions treats `on: schedule` crons as best-effort and frequently delays or silently drops `*/15` runs by **3–15 hours** under platform load. The workflow keeps an off-peak backup `schedule` (`7,22,37,52`), **and** exposes `workflow_dispatch` (which GitHub executes immediately with zero cron queue delay).
+Because this repository is **Public**, standard GitHub Actions runners (`ubuntu-24.04`) are **100% free and unmetered**.
 
-To guarantee exact 15-minute updates, trigger `workflow_dispatch` from a free external scheduler:
+- The workflow includes GitHub's tightest native backup cron (`*/5 * * * *`), which is best-effort and may still be delayed/dropped by GitHub's queue.
+- For **guaranteed every-2-minute updates** (each scan finishes in ~18–35s, giving a safe 3–6× margin inside the 2-minute window with `concurrency` protection against overlaps), trigger `workflow_dispatch` from a free external scheduler:
 
 ### Option A: cron-job.org (No Code, ~1 Minute)
 1. Create a GitHub **Fine-grained Personal Access Token** (`Settings → Developer settings → Personal access tokens → Fine-grained tokens`) scoped **only** to this repository with **Actions: Read and write**.
 2. On [cron-job.org](https://cron-job.org) (free), create a cron job:
    - **URL:** `https://api.github.com/repos/dumbnis/fb-discord-feed/actions/workflows/fb_to_discord.yml/dispatches`
-   - **Schedule:** Every 15 minutes (or your preferred hours)
+   - **Schedule:** Every **2 minutes** (`*/2 * * * *`)
    - **Method:** `POST`
    - **Headers:**
      - `Authorization: Bearer <YOUR_FINE_GRAINED_PAT>`
@@ -58,8 +62,6 @@ cd scheduler
 npx wrangler secret put GITHUB_TOKEN   # Paste the Fine-grained PAT (Actions: Read and write)
 npx wrangler deploy
 ```
-
-> **Private Repo Actions Minutes Note:** GitHub Free gives 2,000 Actions minutes/month for private repositories (rounded up per job). Using preinstalled Google Chrome keeps runs ~15–25s (**1 billed minute** instead of 2). Running every 15 minutes from 10:00–22:59 UTC+8 + hourly overnight is ~63 runs/day (~1,890 min/month — right within the 2,000-minute free tier).
 
 ---
 

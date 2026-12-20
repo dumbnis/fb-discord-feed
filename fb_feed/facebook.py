@@ -28,11 +28,14 @@ log = logging.getLogger("fb_feed.facebook")
 
 
 def resolve_canonical_page_url(url: str) -> str:
-    """Resolves /share/ links to the canonical Facebook Page URL without triggering a login wall."""
+    """Resolves /share/ or short links to the canonical Facebook Page URL without triggering a login wall."""
     if not url:
         return ""
+    clean_input = url.split("?")[0].rstrip("/")
+    if "/share/" not in url and "fb.me" not in url and "/login" not in url:
+        return clean_input
     try:
-        r = requests.get(url, headers=CRAWLER_HEADERS, allow_redirects=True, timeout=15)
+        r = requests.get(url, headers=CRAWLER_HEADERS, allow_redirects=True, timeout=12)
         if "/login" in r.url:
             qs = parse_qs(urlparse(r.url).query)
             if "next" in qs:
@@ -50,7 +53,7 @@ def resolve_canonical_page_url(url: str) -> str:
             return final_url
     except Exception as e:
         log.warning("Canonical URL resolution note: %s", e)
-    return url.split("?")[0].rstrip("/")
+    return clean_input
 
 
 def launch_browser(playwright_instance: Any, preferred_channel: str = "chrome") -> Any:

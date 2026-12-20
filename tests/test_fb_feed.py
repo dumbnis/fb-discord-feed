@@ -210,6 +210,56 @@ class TestDiscordAndSelection(unittest.TestCase):
         selected = scraper.select_posts_to_send(posts, seen_ids=[], now_ts=now, lookback_seconds=86400)
         self.assertEqual([p["id"] for p in selected], ["pfbidMid", "pfbidNew"])
 
+    def test_build_video_embed_url(self):
+        from fb_feed.discord import build_video_embed_url
+
+        self.assertEqual(
+            build_video_embed_url("https://www.facebook.com/reel/1723376502489640/"),
+            "https://facebed.com/reel/1723376502489640/",
+        )
+        self.assertEqual(
+            build_video_embed_url("https://m.facebook.com/Page/videos/1583474983615090/"),
+            "https://facebed.com/Page/videos/1583474983615090/",
+        )
+        self.assertEqual(build_video_embed_url("https://www.facebook.com/reel/123/", embed_domain=""), "")
+        self.assertEqual(build_video_embed_url("https://example.com/video.mp4"), "")
+
+    def test_send_video_post_embeds_inline_without_downloading(self):
+        from fb_feed.discord import send_post_to_discord
+
+        post = build_post_obj(
+            "https://www.facebook.com/reel/1723376502489640/",
+            "New mount trailer",
+            [],
+            video_url="https://www.facebook.com/reel/1723376502489640/",
+        )
+        settings = Settings(discord_webhook_url="https://discord.com/api/webhooks/1/abc", video_embed_domain="facebed.com")
+        sent_payloads = []
+
+        def fake_post(url, json_payload=None, files_payload=None, timeout=30):
+            sent_payloads.append((json_payload, files_payload))
+
+        with patch("fb_feed.discord.post_to_discord_with_retry", side_effect=fake_post), \
+             patch("fb_feed.discord.time.sleep"):
+            send_post_to_discord(post, settings, is_first=True)
+
+        self.assertEqual(len(sent_payloads), 2)
+        # First message: caption + masked original link with flags=4 (suppress random text link previews)
+        self.assertEqual(sent_payloads[0][0]["flags"], 4)
+        self.assertIn("<https://www.facebook.com/reel/1723376502489640/>", sent_payloads[0][0]["content"])
+        self.assertIsNone(sent_payloads[0][1])
+        # Second message: facebed.com URL with NO flags=4 and NO files uploaded -> inline Discord player
+        self.assertEqual(sent_payloads[1][0], {"content": "https://facebed.com/reel/1723376502489640/"})
+        self.assertIsNone(sent_payloads[1][1])
+
+    def test_canonical_url_short_circuits_without_http(self):
+        from fb_feed.facebook import resolve_canonical_page_url
+
+        with patch("fb_feed.facebook.requests.get") as mock_get:
+            res = resolve_canonical_page_url("https://www.facebook.com/WhereWindsMeetHMT/?ref=1")
+            self.assertEqual(res, "https://www.facebook.com/WhereWindsMeetHMT")
+            mock_get.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

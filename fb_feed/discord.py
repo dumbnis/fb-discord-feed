@@ -2,6 +2,7 @@
 
 import io
 import logging
+import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 import requests
@@ -119,6 +120,25 @@ def post_to_discord_with_retry(
     raise RuntimeError(f"Failed to send message to Discord after retries: {last_err}")
 
 
+def build_video_embed_url(video_url: str, embed_domain: str = "facebed.com") -> str:
+    """Rewrites a Facebook video/Reel URL to an inline Discord-playable embed proxy URL (no downloading)."""
+    if not video_url:
+        return ""
+    domain = (embed_domain or "").strip().strip("/")
+    if not domain:
+        return ""
+    domain = domain.removeprefix("https://").removeprefix("http://")
+    cleaned = video_url.strip()
+    rewritten = re.sub(
+        r"^https?://(?:www\.|m\.|mbasic\.|web\.)?facebook\.com/",
+        f"https://{domain}/",
+        cleaned,
+        count=1,
+        flags=re.IGNORECASE,
+    )
+    return rewritten if rewritten != cleaned else ""
+
+
 def send_post_to_discord(post: Dict[str, Any], settings: Settings, is_first: bool = True) -> None:
     target = settings.target_webhook
 
@@ -150,6 +170,15 @@ def send_post_to_discord(post: Dict[str, Any], settings: Settings, is_first: boo
             log.info("Sent text message for post %s to Discord.", post["id"])
 
     if post.get("video_url"):
+        embed_url = build_video_embed_url(post["video_url"], settings.video_embed_domain)
+        if embed_url:
+            if settings.dry_run:
+                log.info("[DRY RUN] Would send inline Discord video embed: %s", embed_url)
+            else:
+                # Omit flags=4 and angle brackets so Discord renders the inline playable video player
+                post_to_discord_with_retry(target, json_payload={"content": embed_url}, timeout=20)
+                log.info("Sent inline Discord video embed for post %s (%s).", post["id"], settings.video_embed_domain)
+                time.sleep(0.5)
         return
 
     images = resolve_post_hd_images(post)

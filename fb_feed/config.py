@@ -82,7 +82,8 @@ class Settings:
     state_max_entries: int = 120
     lookback_hours: int = 24
     max_posts: int = 10
-    scrape_retries: int = 3
+    scrape_retries: int = 2
+    video_embed_domain: str = "facebed.com"
     debug: bool = False
     dry_run: bool = False
     debug_dir: str = "debug_artifacts"
@@ -100,7 +101,8 @@ class Settings:
             state_max_entries=max(40, _env_int("STATE_MAX_ENTRIES", 120)),
             lookback_hours=max(1, _env_int("LOOKBACK_HOURS", 24)),
             max_posts=max(1, _env_int("MAX_POSTS_TO_CHECK", 10)),
-            scrape_retries=max(1, _env_int("SCRAPE_RETRIES", 3)),
+            scrape_retries=max(1, _env_int("SCRAPE_RETRIES", 2)),
+            video_embed_domain=os.environ.get("VIDEO_EMBED_DOMAIN", "facebed.com").strip(),
             debug=_env_bool("DEBUG", False),
             dry_run=_env_bool("DRY_RUN", False),
             debug_dir=os.environ.get("DEBUG_DIR", "debug_artifacts").strip() or "debug_artifacts",
