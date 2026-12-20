@@ -218,9 +218,21 @@ def scrape_via_embed_plugin(context: Any, target_url: str) -> Optional[Dict[str,
     return None
 
 
+def _matching_user_agent(browser: Any) -> str:
+    """Builds a non-headless Chrome UA matching the launched browser's major version and OS."""
+    ver = str(getattr(browser, "version", "") or "").strip()
+    m = re.match(r"(\d+)", ver)
+    major = m.group(1) if m else "134"
+    return (
+        f"Mozilla/5.0 (X11; Linux x86_64) "
+        f"AppleWebKit/537.36 (KHTML, like Gecko) "
+        f"Chrome/{major}.0.0.0 Safari/537.36"
+    )
+
+
 def _new_stealth_context(browser: Any) -> Any:
     context = browser.new_context(
-        user_agent=BROWSER_HEADERS["User-Agent"],
+        user_agent=_matching_user_agent(browser),
         viewport={"width": 1440, "height": 1080},
         device_scale_factor=2,
         locale="zh-TW",
@@ -249,14 +261,6 @@ def scrape_direct_page_feed(
         context = _new_stealth_context(browser)
         p = context.new_page()
         try:
-            # Abort heavy video/font downloads while keeping images/JS/XHR intact to avoid bot heuristics
-            p.route(
-                "**/*",
-                lambda route: route.abort()
-                if route.request.resource_type in ("media", "font")
-                else route.continue_(),
-            )
-
             def on_response(resp: Any) -> None:
                 if "/api/graphql" in resp.url:
                     try:
