@@ -8,10 +8,9 @@ GITHUB_REPO = "fb-discord-feed"
 WORKFLOW_FILE = "fb_to_discord.yml"
 GITHUB_REF = "main"
 
-# Exact 15-minute schedule from 10:00–22:59 UTC+8 (02:00–14:59 UTC)
-# and hourly overnight (00:00–01:59, 15:00–23:59 UTC)
+# Every 2 minutes, 24/7 — fast enough for near-instant posting while giving
+# each ~20-35s GitHub Actions scan a 3x-6x safety margin to finish cleanly.
 [triggers]
 crons = [
-  "*/15 2-14 * * *",
-  "0 0-1,15-23 * * *"
+  "*/2 * * * *"
 ]

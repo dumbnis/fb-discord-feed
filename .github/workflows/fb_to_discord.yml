@@ -1,13 +1,12 @@
 name: Facebook Page to Discord Thread
 
 on:
-  # Backup GitHub Actions schedule (offset off :00/:15/:30/:45 to reduce GitHub queue spikes).
+  # Tightest native GitHub Actions schedule (5-minute minimum, 24/7).
   # NOTE: GitHub Actions `schedule` is best-effort and may delay/drop runs under heavy platform load.
-  # For guaranteed exact 15-minute execution, use the included Cloudflare Worker or cron-job.org
+  # For guaranteed every-2-minute execution, use the included Cloudflare Worker or cron-job.org
   # to trigger `workflow_dispatch` (see README.md).
   schedule:
-    - cron: '7,22,37,52 2-14 * * *'
-    - cron: '37 0-1,15-23 * * *'
+    - cron: '*/5 * * * *'
   workflow_dispatch:
     inputs:
       debug:
@@ -35,7 +34,7 @@ env:
 jobs:
   scrape-and-post:
     runs-on: ubuntu-24.04
-    timeout-minutes: 4
+    timeout-minutes: 2
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -65,6 +64,7 @@ jobs:
           DISCORD_THREAD_ID: ${{ secrets.DISCORD_THREAD_ID }}
           HEARTBEAT_URL: ${{ secrets.HEARTBEAT_URL }}
           ERROR_WEBHOOK_URL: ${{ secrets.ERROR_WEBHOOK_URL }}
+          VIDEO_EMBED_DOMAIN: ${{ vars.VIDEO_EMBED_DOMAIN || 'facebed.com' }}
           DEBUG: ${{ inputs.debug || 'false' }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
         run: python scraper.py
