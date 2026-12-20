@@ -10,7 +10,7 @@ import requests
 from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright
 
-from .config import BROWSER_HEADERS, CRAWLER_HEADERS, Settings
+from .config import BROWSER_HEADERS, BROWSER_NAV_HEADERS, CRAWLER_HEADERS, Settings
 from .logging_utils import save_page_diagnostics
 from .media import extract_hd_images_from_container, extract_photo_links_from_container
 from .parser import (
@@ -18,7 +18,7 @@ from .parser import (
     extract_1to1_caption,
     extract_post_timestamp,
     extract_posts_from_relay_json_strings,
-    is_card_pinned,
+    extract_videos_from_videos_tab_html,
     is_nested_comment_article,
     is_transient_error_text,
 )
@@ -124,8 +124,6 @@ def _parse_dom_articles(
     for art in all_articles:
         if is_nested_comment_article(art):
             skipped_comments += 1
-            continue
-        if is_card_pinned(art):
             continue
 
         # Skip empty skeleton placeholders
@@ -466,15 +464,46 @@ def scrape_direct_page_feed(
     return [], diagnostics
 
 
+def fetch_page_videos_tab(canonical_page_url: str, max_posts: int = 10) -> List[Dict[str, Any]]:
+    """Fetches <page>/videos/ via fast HTTP GET and extracts chronological Videos/Reels from Relay JSON."""
+    if not canonical_page_url:
+        return []
+    videos_url = f"{canonical_page_url.rstrip('/')}/videos/"
+    t0 = time.time()
+    try:
+        r = requests.get(videos_url, headers=BROWSER_NAV_HEADERS, timeout=15)
+        if r.status_code != 200 or "/login" in (r.url or "").lower():
+            log.debug("Videos tab HTTP %s -> %s", r.status_code, (r.url or "")[:80])
+            return []
+        videos = extract_videos_from_videos_tab_html(r.text, canonical_page_url, max_posts=max_posts)
+        log.info("Videos tab HTTP fetch returned %d video/Reel post(s) in %.1fs.", len(videos), time.time() - t0)
+        return videos
+    except Exception as e:
+        log.warning("Videos tab HTTP fetch note: %s", e)
+        return []
+
+
 def scrape_recent_fb_posts(settings: Settings) -> Tuple[List[Dict[str, Any]], int, Dict[str, Any]]:
-    """Scrapes recent posts from the configured Facebook Page."""
+    """Scrapes recent posts from the configured Facebook Page (main feed + /videos/ Relay JSON)."""
     now_ts = int(time.time())
     canonical_url = resolve_canonical_page_url(settings.fb_page_url)
     log.info("Resolved canonical Facebook Page URL (len=%d)", len(canonical_url))
 
+    # Fast HTTP scrape of /videos/ catches all chronological Reels/Videos even if main feed is limited or login-walled
+    video_tab_posts = fetch_page_videos_tab(canonical_url, max_posts=settings.max_posts)
+
     with sync_playwright() as p:
         browser = launch_browser(p, preferred_channel=settings.playwright_channel)
         posts, diagnostics = scrape_direct_page_feed(browser, canonical_url, now_ts, settings)
+
+        # Merge /videos/ tab posts into main feed results (deduped by video ID / caption hash)
+        for vp in video_tab_posts:
+            existing = next((ex for ex in posts if is_same_post(vp, ex)), None)
+            if existing is not None:
+                _merge_post_into(existing, vp)
+            else:
+                posts.append(vp)
+        diagnostics["videos_tab_posts"] = len(video_tab_posts)
 
         # Only enrich posts that are missing timestamp or media
         needs_enrichment = [
