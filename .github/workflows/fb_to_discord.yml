@@ -1,13 +1,33 @@
 name: Facebook Page to Discord Thread
 
 on:
+  # Backup GitHub Actions schedule (offset off :00/:15/:30/:45 to reduce GitHub queue spikes).
+  # NOTE: GitHub Actions `schedule` is best-effort and may delay/drop runs under heavy platform load.
+  # For guaranteed exact 15-minute execution, use the included Cloudflare Worker or cron-job.org
+  # to trigger `workflow_dispatch` (see README.md).
   schedule:
-    - cron: '*/15 2-14 * * *'
-    - cron: '0 0-1,15-23 * * *'
+    - cron: '7,22,37,52 2-14 * * *'
+    - cron: '37 0-1,15-23 * * *'
   workflow_dispatch:
+    inputs:
+      debug:
+        description: 'Enable debug logging and upload diagnostic artifacts'
+        type: boolean
+        default: false
+      dry_run:
+        description: 'Scrape and verify HD images without posting to Discord or committing state'
+        type: boolean
+        default: false
+  repository_dispatch:
+    types: [trigger-scrape]
 
 permissions:
   contents: write
+
+# Prevent overlapping scheduled + external-triggered runs from double-posting or racing on last_post_id.txt
+concurrency:
+  group: fb-discord-feed
+  cancel-in-progress: false
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -15,7 +35,7 @@ env:
 jobs:
   scrape-and-post:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 4
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -26,20 +46,16 @@ jobs:
           python-version: '3.12'
           cache: 'pip'
 
-      - name: Cache Playwright Chromium Binary
-        id: playwright-cache
-        uses: actions/cache@v5
-        with:
-          path: ~/.cache/ms-playwright
-          key: ${{ runner.os }}-playwright-1.49.1
+      - name: Install Python dependencies
+        run: pip install --disable-pip-version-check -r requirements.txt
 
-      - name: Install dependencies
+      - name: Ensure headless browser is available
         run: |
-          pip install -r requirements.txt
-          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
-            playwright install --with-deps chromium
+          if command -v google-chrome >/dev/null 2>&1; then
+            echo "Using preinstalled Google Chrome: $(google-chrome --version)"
           else
-            playwright install-deps chromium
+            echo "Preinstalled Google Chrome not found; installing Playwright Chromium..."
+            playwright install --with-deps chromium
           fi
 
       - name: Run Scraper
@@ -47,9 +63,23 @@ jobs:
           FB_PAGE_URL: ${{ secrets.FB_PAGE_URL }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           DISCORD_THREAD_ID: ${{ secrets.DISCORD_THREAD_ID }}
+          HEARTBEAT_URL: ${{ secrets.HEARTBEAT_URL }}
+          ERROR_WEBHOOK_URL: ${{ secrets.ERROR_WEBHOOK_URL }}
+          DEBUG: ${{ inputs.debug || 'false' }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
         run: python scraper.py
 
+      - name: Upload debug diagnostics (if generated)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-diagnostics-${{ github.run_id }}
+          path: debug_artifacts/
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Commit updated post ID
+        if: inputs.dry_run != true
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
