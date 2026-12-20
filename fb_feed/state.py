@@ -44,6 +44,7 @@ def normalize_fb_url(url: str) -> str:
         r"(pfbid[A-Za-z0-9]+)",
         r"/reel/(\d+)",
         r"/videos/(\d+)",
+        r"[?&]v=(\d+)",
         r"story_fbid=([A-Za-z0-9]+)",
         r"/posts/([A-Za-z0-9]+)",
         r"fbid=(\d+)",

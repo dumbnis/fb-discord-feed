@@ -346,3 +346,90 @@ def extract_posts_from_relay_json_strings(
                 break
 
     return posts
+
+
+def extract_videos_from_videos_tab_html(
+    html_text: str,
+    canonical_page_url: str,
+    max_posts: int = 10,
+) -> List[Dict[str, Any]]:
+    """Extracts chronological videos/Reels from a Facebook Page's /videos/ Relay JSON (latest_videos/all_videos)."""
+    if not html_text:
+        return []
+    soup = BeautifulSoup(html_text, "html.parser")
+    by_vid: Dict[str, Dict[str, Any]] = {}
+    base_page = canonical_page_url.rstrip("/")
+
+    def consider_video_node(node: Any) -> None:
+        if not isinstance(node, dict):
+            return
+        vid = str(node.get("id") or "").strip()
+        if not vid.isdigit():
+            return
+        ts = int(node.get("publish_time") or node.get("creation_time") or 0)
+
+        caption = ""
+        cs = node.get("creation_story")
+        if isinstance(cs, dict) and isinstance(cs.get("message"), dict):
+            caption = str(cs["message"].get("text") or "").strip()
+        if not caption:
+            st = node.get("savable_title")
+            if isinstance(st, dict):
+                caption = str(st.get("text") or "").strip()
+        if not caption:
+            ttl = node.get("title")
+            if isinstance(ttl, dict):
+                caption = str(ttl.get("text") or "").strip()
+        if is_login_wall_text(caption):
+            caption = ""
+
+        raw_uri = str(node.get("canonical_uri_with_fallback") or node.get("permalink_url") or "")
+        if "/reel/" in raw_uri or not base_page:
+            video_url = f"https://www.facebook.com/reel/{vid}/"
+        else:
+            video_url = f"{base_page}/videos/{vid}/"
+
+        existing = by_vid.get(vid)
+        if existing is None:
+            by_vid[vid] = build_post_obj(video_url, caption, [], video_url=video_url, timestamp=ts)
+        else:
+            if ts and not existing.get("timestamp"):
+                existing["timestamp"] = ts
+            if len(caption) > len(existing.get("text", "")):
+                updated = build_post_obj(video_url, caption, [], video_url=video_url, timestamp=existing.get("timestamp") or ts)
+                by_vid[vid] = updated
+
+    def walk(obj: Any) -> None:
+        if isinstance(obj, dict):
+            lv = obj.get("latest_videos")
+            if isinstance(lv, dict):
+                for edge in lv.get("edges") or []:
+                    if isinstance(edge, dict):
+                        consider_video_node(edge.get("node"))
+            av = obj.get("all_videos")
+            if isinstance(av, dict):
+                for edge in av.get("edges") or []:
+                    if isinstance(edge, dict) and isinstance(edge.get("node"), dict):
+                        renderer = edge["node"].get("channel_tab_thumbnail_renderer")
+                        if isinstance(renderer, dict) and isinstance(renderer.get("video"), dict):
+                            consider_video_node(renderer["video"])
+                        else:
+                            consider_video_node(edge["node"])
+            for v in obj.values():
+                walk(v)
+        elif isinstance(obj, list):
+            for x in obj:
+                walk(x)
+
+    for sc in soup.find_all("script", {"type": "application/json"}):
+        raw = sc.string
+        if not raw or ("latest_videos" not in raw and "all_videos" not in raw):
+            continue
+        try:
+            walk(json.loads(raw))
+        except Exception:
+            continue
+
+    videos = list(by_vid.values())
+    videos.sort(key=lambda x: x.get("timestamp") or 0, reverse=True)
+    return videos[:max_posts]

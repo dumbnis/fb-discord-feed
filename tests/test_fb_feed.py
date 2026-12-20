@@ -260,6 +260,39 @@ class TestDiscordAndSelection(unittest.TestCase):
             self.assertEqual(res, "https://www.facebook.com/WhereWindsMeetHMT")
             mock_get.assert_not_called()
 
+    def test_extract_videos_from_videos_tab_html(self):
+        from fb_feed.parser import extract_videos_from_videos_tab_html
+
+        html_doc = """
+        <html><body>
+        <script type="application/json">
+        {"latest_videos": {"edges": [
+          {"node": {
+            "id": "2288614098369645",
+            "publish_time": 1797688832,
+            "canonical_uri_with_fallback": "https://www.facebook.com/reel/2288614098369645/",
+            "creation_story": {"message": {"text": "New expansion trailer"}}
+          }},
+          {"node": {
+            "id": "1723376502489640",
+            "publish_time": 1797681636,
+            "canonical_uri_with_fallback": "https://www.facebook.com/Page/videos/slug/1723376502489640/",
+            "savable_title": {"text": "Earlier mount video"}
+          }}
+        ]}}
+        </script>
+        </body></html>
+        """
+        vids = extract_videos_from_videos_tab_html(html_doc, "https://www.facebook.com/Page")
+        self.assertEqual(len(vids), 2)
+        self.assertEqual(vids[0]["id"], "2288614098369645")
+        self.assertEqual(vids[0]["timestamp"], 1797688832)
+        self.assertEqual(vids[0]["text"], "New expansion trailer")
+        self.assertEqual(vids[0]["video_url"], "https://www.facebook.com/reel/2288614098369645/")
+        self.assertEqual(vids[1]["id"], "1723376502489640")
+        self.assertEqual(vids[1]["video_url"], "https://www.facebook.com/Page/videos/1723376502489640/")
+        self.assertEqual(normalize_fb_url("https://www.facebook.com/watch/?v=2288614098369645"), "2288614098369645")
+
 
 if __name__ == "__main__":
     unittest.main()
