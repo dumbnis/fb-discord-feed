@@ -87,7 +87,7 @@ class Settings:
     debug: bool = False
     dry_run: bool = False
     debug_dir: str = "debug_artifacts"
-    playwright_channel: str = "chrome"
+    playwright_channel: str = "chromium"
     heartbeat_url: str = ""
     error_webhook_url: str = ""
 
@@ -106,7 +106,7 @@ class Settings:
             debug=_env_bool("DEBUG", False),
             dry_run=_env_bool("DRY_RUN", False),
             debug_dir=os.environ.get("DEBUG_DIR", "debug_artifacts").strip() or "debug_artifacts",
-            playwright_channel=os.environ.get("PLAYWRIGHT_CHANNEL", "chrome").strip(),
+            playwright_channel=os.environ.get("PLAYWRIGHT_CHANNEL", "chromium").strip(),
             heartbeat_url=os.environ.get("HEARTBEAT_URL", "").strip(),
             error_webhook_url=os.environ.get("ERROR_WEBHOOK_URL", "").strip(),
         )
