@@ -219,12 +219,12 @@ def scrape_via_embed_plugin(context: Any, target_url: str) -> Optional[Dict[str,
 
 
 def _matching_user_agent(browser: Any) -> str:
-    """Builds a non-headless Chrome UA matching the launched browser's major version and OS."""
+    """Builds a non-headless Chrome UA matching the launched browser's major version."""
     ver = str(getattr(browser, "version", "") or "").strip()
     m = re.match(r"(\d+)", ver)
-    major = m.group(1) if m else "134"
+    major = m.group(1) if m else "131"
     return (
-        f"Mozilla/5.0 (X11; Linux x86_64) "
+        f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         f"AppleWebKit/537.36 (KHTML, like Gecko) "
         f"Chrome/{major}.0.0.0 Safari/537.36"
     )
@@ -299,7 +299,7 @@ def scrape_direct_page_feed(
 
             # Wait briefly for either post articles or modal dialog to render
             try:
-                p.wait_for_selector('div[role="article"], div[role="dialog"]', timeout=7000)
+                p.wait_for_selector('div[role="article"], div[role="dialog"]', timeout=5000)
             except Exception:
                 pass
             time.sleep(1.5)
@@ -308,8 +308,8 @@ def scrape_direct_page_feed(
             close_btn = p.locator('[aria-label="Close"], [aria-label="關閉"]').first
             if close_btn.count() > 0:
                 try:
-                    close_btn.click(timeout=2500)
-                    time.sleep(0.6)
+                    close_btn.click(timeout=2000)
+                    time.sleep(0.5)
                 except Exception:
                     pass
 
@@ -321,7 +321,32 @@ def scrape_direct_page_feed(
                 pass
 
             if is_transient_error_text(body_text):
+                err_soup = BeautifulSoup(p.content(), "html.parser")
+                err_scripts = [sc.string for sc in err_soup.find_all("script", {"type": "application/json"}) if sc.string]
+                recovered = extract_posts_from_relay_json_strings(
+                    err_scripts + graphql_blobs,
+                    canonical_page_url,
+                    max_posts=settings.max_posts,
+                )
                 elapsed = round(time.time() - t_start, 2)
+                if recovered:
+                    log.info(
+                        "Attempt %d/%d hit transient timeline error but recovered %d post(s) from Relay JSON (%.1fs).",
+                        attempt,
+                        settings.scrape_retries,
+                        len(recovered),
+                        elapsed,
+                    )
+                    diagnostics["attempts"].append({
+                        "attempt": attempt,
+                        "http_status": http_status,
+                        "transient_error": True,
+                        "recovered_relay_posts": len(recovered),
+                        "elapsed_s": elapsed,
+                    })
+                    diagnostics["relay_posts"] = len(recovered)
+                    return recovered, diagnostics
+
                 log.warning(
                     "Attempt %d/%d hit Facebook transient error page (%.1fs); retrying with fresh context...",
                     attempt,
@@ -337,7 +362,7 @@ def scrape_direct_page_feed(
                 if settings.debug or attempt == settings.scrape_retries:
                     save_page_diagnostics(p, settings.debug_dir, f"transient_error_attempt_{attempt}", diagnostics)
                 if attempt < settings.scrape_retries:
-                    time.sleep(2.0 * attempt)
+                    time.sleep(1.5)
                 continue
 
             # Expand captions and scroll to load additional posts

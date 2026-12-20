@@ -45,16 +45,18 @@ jobs:
           python-version: '3.12'
           cache: 'pip'
 
-      - name: Install Python dependencies
-        run: pip install --disable-pip-version-check -r requirements.txt
+      - name: Cache Playwright Chromium Binary
+        id: playwright-cache
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-1.66.1
 
-      - name: Ensure headless browser is available
+      - name: Install Python dependencies & Chromium
         run: |
-          if command -v google-chrome >/dev/null 2>&1; then
-            echo "Using preinstalled Google Chrome: $(google-chrome --version)"
-          else
-            echo "Preinstalled Google Chrome not found; installing Playwright Chromium..."
-            playwright install --with-deps chromium
+          pip install --disable-pip-version-check -r requirements.txt
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
+            playwright install chromium
           fi
 
       - name: Run Scraper
